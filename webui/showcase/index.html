@@ -1,0 +1,558 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>星见弥的秘密小屋 · ShowcaseSite</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=Outfit:wght@400;600;700;800&family=Noto+Sans+SC:wght@400;500;700&display=swap" rel="stylesheet">
+  <link rel="stylesheet" href="./showcase.css">
+</head>
+<body>
+  <div class="ambient-bg" aria-hidden="true">
+    <div class="ambient-blob blob-1"></div>
+    <div class="ambient-blob blob-2"></div>
+    <div class="ambient-dots"></div>
+  </div>
+
+  <div class="page-wrap">
+    <!-- 顶部轻导航 -->
+    <header class="top-bar">
+      <div class="top-left">
+        <a href="/" class="back-home-pill" title="返回站长主页">
+          <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><polyline points="15 18 9 12 15 6"></polyline></svg>
+          <span>站长</span>
+        </a>
+        <div class="room-brand">
+          <h1 class="room-title"><span id="sc-agent-name">星见弥</span>的秘密小屋</h1>
+          <span class="room-tagline" id="sc-room-mood-tag">暖灯亮着，欢迎轻轻推门进来玩～</span>
+        </div>
+      </div>
+
+      <div class="top-actions">
+        <button type="button" id="btn-auth-door" class="pill-btn auth-btn">
+          <span class="dot-indicator" id="auth-dot"></span>
+          <span id="auth-btn-label">小屋通行证</span>
+        </button>
+        <button type="button" id="btn-theme-toggle" class="icon-btn" aria-label="切换亮暗主题" title="切换白天/夜晚氛围">
+          <svg class="icon-moon" viewBox="0 0 24 24"><path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"></path></svg>
+          <svg class="icon-sun" viewBox="0 0 24 24"><circle cx="12" cy="12" r="5"></circle><line x1="12" y1="1" x2="12" y2="3"></line><line x1="12" y1="21" x2="12" y2="23"></line><line x1="4.22" y1="4.22" x2="5.64" y2="5.64"></line><line x1="18.36" y1="18.36" x2="19.78" y2="19.78"></line><line x1="1" y1="12" x2="3" y2="12"></line><line x1="21" y1="12" x2="23" y2="12"></line><line x1="4.22" y1="19.78" x2="5.64" y2="18.36"></line><line x1="18.36" y1="5.64" x2="19.78" y2="4.22"></line></svg>
+        </button>
+      </div>
+    </header>
+
+    <div id="sc-toast" class="toast-banner" role="status" aria-live="polite" hidden></div>
+
+    <!-- 核心区：可点击探索的 2D 温馨互动小屋 -->
+    <section class="room-stage-card">
+      <div id="room-scene" class="room-scene light-warm weather-clear" aria-label="星见弥的 2D 互动小屋">
+        <!-- 背景墙壁与地板插画层 (SVG) -->
+        <svg class="room-art-svg" viewBox="0 0 960 460" preserveAspectRatio="xMidYMid slice" aria-hidden="true">
+          <defs>
+            <linearGradient id="wallGrad" x1="0" y1="0" x2="0" y2="1">
+              <stop offset="0%" class="svg-wall-top"/>
+              <stop offset="100%" class="svg-wall-bot"/>
+            </linearGradient>
+            <linearGradient id="floorGrad" x1="0" y1="0" x2="0" y2="1">
+              <stop offset="0%" class="svg-floor-top"/>
+              <stop offset="100%" class="svg-floor-bot"/>
+            </linearGradient>
+            <linearGradient id="skyGrad" x1="0" y1="0" x2="0" y2="1">
+              <stop offset="0%" class="svg-sky-top"/>
+              <stop offset="100%" class="svg-sky-bot"/>
+            </linearGradient>
+            <radialGradient id="lampGlowGrad" cx="50%" cy="40%" r="55%">
+              <stop offset="0%" class="svg-lamp-core"/>
+              <stop offset="100%" stop-color="transparent"/>
+            </radialGradient>
+            <linearGradient id="rugGrad" x1="0" y1="0" x2="1" y2="1">
+              <stop offset="0%" stop-color="#f9a8d4" stop-opacity="0.34"/>
+              <stop offset="100%" stop-color="#a5b4fc" stop-opacity="0.34"/>
+            </linearGradient>
+          </defs>
+
+          <!-- 墙面与木纹腰线 -->
+          <rect x="0" y="0" width="960" height="328" fill="url(#wallGrad)"/>
+          <line x1="0" y1="328" x2="960" y2="328" class="svg-trim" stroke-width="6"/>
+          <!-- 木地板 -->
+          <rect x="0" y="330" width="960" height="130" fill="url(#floorGrad)"/>
+          <g class="svg-floor-lines" opacity="0.22" stroke-width="1.5">
+            <line x1="0" y1="365" x2="960" y2="365"/>
+            <line x1="0" y1="405" x2="960" y2="405"/>
+            <line x1="180" y1="330" x2="150" y2="460"/>
+            <line x1="480" y1="330" x2="480" y2="460"/>
+            <line x1="780" y1="330" x2="810" y2="460"/>
+          </g>
+
+          <!-- 软绵绵圆形地毯 -->
+          <ellipse cx="478" cy="396" rx="225" ry="44" fill="url(#rugGrad)" stroke="#f472b6" stroke-opacity="0.25" stroke-width="2" stroke-dasharray="6 6"/>
+
+          <!-- 左侧大窗户 -->
+          <g transform="translate(56, 48)">
+            <rect x="0" y="0" width="212" height="176" rx="18" class="svg-frame" stroke-width="7"/>
+            <rect x="8" y="8" width="196" height="160" rx="12" fill="url(#skyGrad)"/>
+            <!-- 晴天太阳 / 云朵 -->
+            <g class="weather-art weather-clear-art">
+              <circle cx="158" cy="48" r="22" fill="#fde047" opacity="0.9"/>
+              <path d="M36 92 Q48 74 66 84 Q80 72 96 86 Q106 88 102 100 L34 100 Z" fill="#ffffff" opacity="0.88"/>
+              <path d="M122 126 Q132 114 146 122 Q158 112 170 124 L170 132 L120 132 Z" fill="#ffffff" opacity="0.72"/>
+            </g>
+            <!-- 阴天云层 -->
+            <g class="weather-art weather-cloudy-art">
+              <path d="M26 86 Q44 62 72 74 Q94 56 122 76 Q142 74 146 94 L24 94 Z" fill="#e2e8f0" opacity="0.9"/>
+              <path d="M78 124 Q96 106 120 116 Q142 102 168 120 L174 134 L74 134 Z" fill="#cbd5e1" opacity="0.82"/>
+            </g>
+            <!-- 雨天雨滴 -->
+            <g class="weather-art weather-rain-art">
+              <path d="M32 62 Q52 40 82 54 Q108 38 138 56 Q162 56 164 74 L30 74 Z" fill="#94a3b8" opacity="0.86"/>
+              <g stroke="#93c5fd" stroke-width="2.4" stroke-linecap="round" opacity="0.85">
+                <line x1="48" y1="86" x2="40" y2="110"/>
+                <line x1="82" y1="94" x2="74" y2="118"/>
+                <line x1="116" y1="84" x2="108" y2="108"/>
+                <line x1="150" y1="96" x2="142" y2="120"/>
+                <line x1="66" y1="126" x2="58" y2="150"/>
+                <line x1="130" y1="126" x2="122" y2="150"/>
+              </g>
+            </g>
+            <!-- 星空月亮 -->
+            <g class="weather-art weather-starry-art">
+              <path d="M156 34 A20 20 0 1 0 176 66 A15 15 0 1 1 156 34 Z" fill="#fef08a"/>
+              <circle cx="48" cy="44" r="2.2" fill="#fff"/>
+              <circle cx="88" cy="34" r="1.8" fill="#fde68a"/>
+              <circle cx="114" cy="68" r="2.5" fill="#fff"/>
+              <circle cx="62" cy="92" r="1.6" fill="#c4b5fd"/>
+              <circle cx="136" cy="108" r="2" fill="#fff"/>
+              <circle cx="42" cy="134" r="1.8" fill="#fde68a"/>
+            </g>
+            <!-- 窗格十字与窗帘 -->
+            <line x1="106" y1="8" x2="106" y2="168" class="svg-frame" stroke-width="4.5"/>
+            <line x1="8" y1="92" x2="204" y2="92" class="svg-frame" stroke-width="4.5"/>
+            <path d="M6 6 Q34 52 16 168 L6 168 Z" fill="#f9a8d4" opacity="0.48"/>
+            <path d="M206 6 Q178 52 196 168 L206 168 Z" fill="#f9a8d4" opacity="0.48"/>
+            <!-- 窗台木板 -->
+            <rect x="-14" y="172" width="240" height="16" rx="7" class="svg-wood"/>
+          </g>
+
+          <!-- 墙面中上部：小彩灯串 -->
+          <path d="M286 42 Q470 76 654 40" fill="none" class="svg-wire" stroke-width="2"/>
+          <g class="fairy-lights">
+            <circle cx="332" cy="51" r="4.5" fill="#fde047"/>
+            <circle cx="394" cy="59" r="4.5" fill="#f9a8d4"/>
+            <circle cx="458" cy="62" r="4.5" fill="#93c5fd"/>
+            <circle cx="522" cy="59" r="4.5" fill="#c4b5fd"/>
+            <circle cx="586" cy="51" r="4.5" fill="#fde047"/>
+          </g>
+
+          <!-- 墙上软木白板轮廓 -->
+          <g transform="translate(324, 92)">
+            <rect x="0" y="0" width="194" height="128" rx="14" class="svg-board-frame"/>
+            <rect x="8" y="8" width="178" height="112" rx="9" class="svg-board-bg"/>
+            <!-- 迷你装饰便签 -->
+            <rect x="20" y="20" width="46" height="40" rx="4" fill="#fbcfe8" transform="rotate(-4 43 40)"/>
+            <rect x="76" y="24" width="48" height="42" rx="4" fill="#bae6fd" transform="rotate(3 100 45)"/>
+            <rect x="132" y="18" width="42" height="38" rx="4" fill="#fef08a" transform="rotate(-2 153 37)"/>
+            <rect x="44" y="70" width="54" height="38" rx="4" fill="#ddd6fe" transform="rotate(2 71 89)"/>
+            <rect x="110" y="72" width="52" height="36" rx="4" fill="#fed7aa" transform="rotate(-3 136 90)"/>
+          </g>
+
+          <!-- 墙上照片灵感墙轮廓 -->
+          <g transform="translate(556, 88)">
+            <rect x="0" y="0" width="144" height="120" rx="14" class="svg-cork-frame"/>
+            <rect x="8" y="8" width="128" height="104" rx="9" class="svg-cork-bg"/>
+            <rect x="18" y="18" width="46" height="52" rx="4" fill="#ffffff" transform="rotate(-5 41 44)"/>
+            <rect x="23" y="23" width="36" height="34" rx="2" fill="#a5b4fc" transform="rotate(-5 41 44)"/>
+            <rect x="76" y="22" width="48" height="54" rx="4" fill="#ffffff" transform="rotate(4 100 49)"/>
+            <rect x="81" y="27" width="38" height="36" rx="2" fill="#f9a8d4" transform="rotate(4 100 49)"/>
+            <circle cx="41" cy="20" r="3.5" fill="#fb7185"/>
+            <circle cx="100" cy="24" r="3.5" fill="#38bdf8"/>
+          </g>
+
+          <!-- 右侧书桌与手账区 -->
+          <g transform="translate(650, 224)">
+            <!-- 书桌桌面 -->
+            <rect x="0" y="52" width="256" height="18" rx="7" class="svg-wood"/>
+            <rect x="16" y="70" width="14" height="94" rx="5" class="svg-wood-dark"/>
+            <rect x="226" y="70" width="14" height="94" rx="5" class="svg-wood-dark"/>
+            <!-- 抽屉柜 -->
+            <rect x="150" y="70" width="76" height="72" rx="8" class="svg-wood-mid"/>
+            <line x1="160" y1="106" x2="216" y2="106" class="svg-wood-dark" stroke-width="2"/>
+            <circle cx="188" cy="88" r="3.5" fill="#fef08a"/>
+            <circle cx="188" cy="124" r="3.5" fill="#fef08a"/>
+            <!-- 桌上手账本与画笔筒 -->
+            <rect x="34" y="34" width="66" height="18" rx="4" fill="#fce7f3" stroke="#f472b6" stroke-width="1.5"/>
+            <rect x="116" y="20" width="52" height="32" rx="6" fill="#e0e7ff" stroke="#818cf8" stroke-width="2"/>
+            <circle cx="142" cy="36" r="10" fill="#312e81"/>
+            <circle cx="142" cy="36" r="3.5" fill="#f472b6"/>
+            <!-- 台灯 -->
+            <path d="M214 52 L214 14" stroke="#94a3b8" stroke-width="4" stroke-linecap="round"/>
+            <path d="M196 16 Q214 -4 232 16 Z" fill="#fef08a" stroke="#f59e0b" stroke-width="2"/>
+            <rect x="198" y="48" width="32" height="6" rx="3" fill="#94a3b8"/>
+          </g>
+
+          <!-- 左下软糯猫窝 + 御神签小木架 -->
+          <g transform="translate(76, 306)">
+            <!-- 猫窝 -->
+            <ellipse cx="78" cy="64" rx="70" ry="26" fill="#fbcfe8" stroke="#f472b6" stroke-width="2.5"/>
+            <ellipse cx="78" cy="58" rx="54" ry="17" fill="#fdf2f8"/>
+            <!-- 猫耳朵形状靠垫 -->
+            <path d="M26 48 L36 28 L52 44 Z" fill="#f9a8d4"/>
+            <path d="M130 48 L120 28 L104 44 Z" fill="#f9a8d4"/>
+          </g>
+
+          <!-- 角落小木架 + 猫猫御神签筒 -->
+          <g transform="translate(226, 254)">
+            <rect x="0" y="42" width="76" height="72" rx="10" class="svg-wood-mid"/>
+            <rect x="-4" y="36" width="84" height="12" rx="5" class="svg-wood"/>
+            <!-- 六角红木签筒 -->
+            <rect x="24" y="4" width="28" height="34" rx="5" fill="#f43f5e" stroke="#be123c" stroke-width="2"/>
+            <rect x="29" y="10" width="18" height="22" rx="2" fill="#fffbeb"/>
+            <line x1="34" y1="-6" x2="36" y2="6" stroke="#fde68a" stroke-width="3" stroke-linecap="round"/>
+            <line x1="42" y1="-4" x2="40" y2="6" stroke="#fef08a" stroke-width="3" stroke-linecap="round"/>
+          </g>
+
+          <!-- 灯光氛围光晕层 -->
+          <ellipse class="lamp-ambient-glow" cx="840" cy="240" rx="440" ry="300" fill="url(#lampGlowGrad)"/>
+        </svg>
+
+        <!-- 可点击交互热区层 -->
+        <!-- 1. 窗户天气热区 -->
+        <button type="button" class="hotspot hs-window" data-spot="window" title="看看窗外风景">
+          <span class="hs-tag" id="hs-weather-tag">☀️ 晴朗微风</span>
+        </button>
+
+        <!-- 2. 窗台猫薄荷热区（带动态植物图与水滴动画） -->
+        <button type="button" class="hotspot hs-plant" data-spot="plant" title="点我给窗台猫薄荷浇水">
+          <div class="plant-sprite" id="room-plant-sprite" aria-hidden="true">🌿</div>
+          <div class="water-drops" id="room-water-drops" aria-hidden="true"><span>💧</span><span>💧</span><span>💧</span></div>
+          <span class="hs-tag" id="hs-plant-tag">🌿 窗台猫薄荷 · 点我浇水</span>
+        </button>
+
+        <!-- 3. 墙上白板热区 -->
+        <button type="button" class="hotspot hs-whiteboard" data-spot="whiteboard" title="看看大家的白板便利贴">
+          <span class="hs-tag" id="hs-board-tag">📝 白板便利贴</span>
+        </button>
+
+        <!-- 4. 照片墙热区 -->
+        <button type="button" class="hotspot hs-pinboard" data-spot="pinboard" title="翻翻照片墙和作品柜">
+          <span class="hs-tag" id="hs-pin-tag">🖼️ 照片与画廊</span>
+        </button>
+
+        <!-- 5. 书桌与手账热区 -->
+        <button type="button" class="hotspot hs-desk" data-spot="desk" title="翻翻弥酱的书桌手账与小玩具">
+          <span class="hs-tag" id="hs-desk-tag">📔 书桌手账 & 工坊</span>
+        </button>
+
+        <!-- 6. 台灯热区 -->
+        <button type="button" class="hotspot hs-lamp" data-spot="lamp" title="切换小屋台灯氛围">
+          <span class="hs-tag" id="hs-lamp-tag">💡 暖黄台灯</span>
+        </button>
+
+        <!-- 7. 御神签筒热区 -->
+        <button type="button" class="hotspot hs-omikuji" data-spot="omikuji" title="摇一支今日猫猫御神签">
+          <span class="hs-tag">🎋 抽今日御神签</span>
+        </button>
+
+        <!-- 8. 弥酱角色本尊 + 气泡 -->
+        <div class="mi-actor-wrap">
+          <div class="mi-speech-bubble" id="mi-speech-bubble" role="status">
+            <span id="mi-speech-text">欢迎来我的小屋玩呀～点点屋里的东西都可以逛逛哦！</span>
+          </div>
+          <button type="button" class="mi-character-btn" id="btn-poke-mi" title="轻轻戳戳弥酱">
+            <img src="./avatar.png" alt="星见弥" class="mi-avatar-img" id="mi-avatar-img">
+            <span class="mi-shadow" aria-hidden="true"></span>
+          </button>
+        </div>
+
+        <!-- 左下角音乐小贴纸 -->
+        <div class="room-bgm-chip" id="sc-bgm-chip">
+          <span class="bgm-disc" id="sc-bgm-disc">💿</span>
+          <span id="sc-bgm-text">此刻小屋安安静静的</span>
+        </div>
+      </div>
+
+      <!-- 移动端与快捷探索栏 -->
+      <div class="room-quick-bar">
+        <button type="button" class="quick-chip primary" id="btn-quick-water">💧 给猫薄荷浇水</button>
+        <button type="button" class="quick-chip" id="btn-quick-note">📌 贴白板便利贴</button>
+        <button type="button" class="quick-chip" id="btn-quick-omikuji">🎋 抽猫猫御神签</button>
+        <button type="button" class="quick-chip" id="btn-quick-light">💡 换个灯光氛围</button>
+        <button type="button" class="quick-chip" id="btn-quick-poke">🐾 戳戳弥酱</button>
+      </div>
+    </section>
+
+    <!-- 分区探索标签导航 -->
+    <nav class="zone-tabs" role="tablist" aria-label="小屋分区">
+      <button type="button" class="zone-tab active" data-zone="notes" role="tab" aria-selected="true">📝 白板与串门</button>
+      <button type="button" class="zone-tab" data-zone="gallery" role="tab" aria-selected="false">🎨 作品柜与照片墙</button>
+      <button type="button" class="zone-tab" data-zone="daily" role="tab" aria-selected="false">📔 手账与日常安利</button>
+      <button type="button" class="zone-tab" data-zone="omikuji" role="tab" aria-selected="false">🎋 每日猫猫签</button>
+    </nav>
+
+    <!-- 分区 1：白板便利贴 + 妹妹串门 + 小屋近况 -->
+    <section id="zone-notes" class="zone-panel active">
+      <div class="zone-grid two-col">
+        <div class="cozy-card">
+          <div class="card-head">
+            <div>
+              <h2>📝 墙上的白板便利贴</h2>
+              <p class="card-sub">大家留给弥酱的小纸条都贴在这里</p>
+            </div>
+            <button type="button" id="btn-open-note-composer" class="pill-btn primary-soft">📌 写一张便签</button>
+          </div>
+
+          <!-- 便利贴编辑器（点击展开） -->
+          <div id="note-composer" class="note-composer" hidden>
+            <div id="note-auth-hint" class="composer-hint" hidden>
+              <span>想在白板上贴便利贴，需要先登录「小屋通行证」哦（首次注册可私聊弥酱发「小屋门卡」领密钥）～</span>
+              <button type="button" class="pill-btn primary-soft" id="btn-composer-verify">登录 / 注册</button>
+            </div>
+            <form id="note-form" class="composer-form">
+              <textarea id="note-text-input" rows="3" maxlength="120" placeholder="写一句想对弥酱说的话吧（120 字以内）…"></textarea>
+              <div class="composer-footer">
+                <div class="color-picker" role="radiogroup" aria-label="便利贴颜色">
+                  <button type="button" class="color-dot pink active" data-color="pink" title="樱花粉"></button>
+                  <button type="button" class="color-dot cyan" data-color="cyan" title="晴空蓝"></button>
+                  <button type="button" class="color-dot amber" data-color="amber" title="奶油黄"></button>
+                  <button type="button" class="color-dot violet" data-color="violet" title="香芋紫"></button>
+                </div>
+                <div class="composer-actions">
+                  <span class="char-count" id="note-char-count">0/120</span>
+                  <button type="button" class="pill-btn ghost" id="btn-cancel-note">收起</button>
+                  <button type="submit" class="pill-btn primary" id="btn-submit-note">贴到白板上</button>
+                </div>
+              </div>
+            </form>
+          </div>
+
+          <div id="sc-notes-grid" class="notes-wall"></div>
+        </div>
+
+        <div class="stack-col">
+          <!-- 妹妹串门彩蛋卡 -->
+          <div class="cozy-card sister-card">
+            <div class="card-head">
+              <div>
+                <h2>🌸 绫香的串门小彩蛋</h2>
+                <p class="card-sub">妹妹星见绫香偶尔也会溜来姐姐屋里坐坐</p>
+              </div>
+            </div>
+            <div id="sc-sister-list" class="warm-list"></div>
+          </div>
+
+          <!-- 房间摆件与近期生活动态 -->
+          <div class="cozy-card">
+            <div class="card-head">
+              <div>
+                <h2>🐾 小屋近期小事</h2>
+                <p class="card-sub">弥酱的日常轨迹和来串门的小伙伴</p>
+              </div>
+            </div>
+            <div id="sc-acts-list" class="warm-list"></div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- 分区 2：工坊作品柜 + 照片墙 + 房间摆件 -->
+    <section id="zone-gallery" class="zone-panel">
+      <div class="cozy-card section-gap">
+        <div class="card-head">
+          <div>
+            <h2>🎨 弥酱创意工坊 · 公开作品柜</h2>
+            <p class="card-sub">点开就能欣赏弥酱画的小卡片，还能直接玩她做的 HTML 小玩具</p>
+          </div>
+        </div>
+        <div id="sc-studio-grid" class="gallery-grid"></div>
+      </div>
+
+      <div class="zone-grid two-col">
+        <div class="cozy-card">
+          <div class="card-head">
+            <div>
+              <h2>🖼️ 灵感软木照片墙</h2>
+              <p class="card-sub">弥酱喜欢的小图和留念都钉在这里啦</p>
+            </div>
+          </div>
+          <div id="sc-pins-grid" class="pins-grid"></div>
+        </div>
+
+        <div class="cozy-card">
+          <div class="card-head">
+            <div>
+              <h2>🎁 房间里的可爱摆件</h2>
+              <p class="card-sub">散落在书桌、窗台和书架上的小宝贝</p>
+            </div>
+          </div>
+          <div id="sc-decor-grid" class="decor-grid"></div>
+        </div>
+      </div>
+    </section>
+
+    <!-- 分区 3：书桌手账 + 空间随笔 + B站安利 -->
+    <section id="zone-daily" class="zone-panel">
+      <div class="zone-grid two-col section-gap">
+        <div class="cozy-card notebook-card">
+          <div class="card-head">
+            <div>
+              <h2>📔 书桌上的小手账</h2>
+              <p class="card-sub">翻开看看弥酱记下来的公开小笔记</p>
+            </div>
+          </div>
+          <div id="sc-nb-list" class="notebook-list"></div>
+        </div>
+
+        <div class="cozy-card">
+          <div class="card-head">
+            <div>
+              <h2>☁️ 弥酱的空间随笔</h2>
+              <p class="card-sub">最近随手记下的公开日常碎片</p>
+            </div>
+          </div>
+          <div id="sc-qzone-list" class="diary-list"></div>
+        </div>
+      </div>
+
+      <div class="cozy-card">
+        <div class="card-head">
+          <div>
+            <h2>📺 弥酱最近在 B 站刷到的好东西</h2>
+            <p class="card-sub">觉得有意思的视频都悄悄收进安利墙啦</p>
+          </div>
+        </div>
+        <div id="sc-bili-grid" class="bili-grid"></div>
+      </div>
+    </section>
+
+    <!-- 分区 4：每日猫猫御神签 -->
+    <section id="zone-omikuji" class="zone-panel">
+      <div class="cozy-card omikuji-stage">
+        <div class="omikuji-intro">
+          <div class="shrine-box" id="omikuji-shaker" aria-hidden="true">🎋</div>
+          <h2>浅草寺 · 弥酱猫猫御神签</h2>
+          <p class="card-sub">每天来小屋摇一支属于今天的猫猫签，看看今天宜做什么小事吧～</p>
+          <button type="button" id="btn-draw-omikuji" class="pill-btn primary lg">✨ 摇一摇签筒</button>
+        </div>
+
+        <div id="omikuji-result" class="omikuji-slip" hidden>
+          <div class="slip-badge" id="omi-level">🌟【大吉】</div>
+          <h3 class="slip-title" id="omi-title">第七签 · 晴空喵鸣</h3>
+          <p class="slip-poem" id="omi-poem"></p>
+          <div class="slip-yiji">
+            <div class="yiji-item good"><span>宜</span><p id="omi-yi"></p></div>
+            <div class="yiji-item avoid"><span>忌</span><p id="omi-ji"></p></div>
+          </div>
+          <div class="slip-comment">
+            <strong>🐾 弥酱悄悄说：</strong>
+            <span id="omi-comment"></span>
+          </div>
+          <p class="slip-note" id="omi-repeat-note" hidden></p>
+        </div>
+      </div>
+    </section>
+
+    <footer class="room-footer">
+      <span>✨ 星见弥的秘密小屋 · <a href="/">站长</a></span>
+      <span>想和弥酱实时聊天或约画卡片，欢迎在 QQ 群里 <code>@星见弥</code> 找她玩哦～</span>
+    </footer>
+  </div>
+
+  <!-- 弹窗 1：窗台猫薄荷浇水 -->
+  <div id="modal-water" class="modal-backdrop" hidden>
+    <div class="modal-card" role="dialog" aria-modal="true" aria-labelledby="modal-water-title">
+      <div class="modal-head">
+        <h3 id="modal-water-title">🌿 窗台上的猫薄荷</h3>
+        <button type="button" class="icon-btn sm modal-close" data-close="modal-water" aria-label="关闭">✕</button>
+      </div>
+      <div class="plant-modal-body">
+        <div class="plant-big-icon" id="modal-plant-icon">🌿</div>
+        <h4 id="modal-plant-name">窗台猫薄荷</h4>
+        <p class="plant-story" id="modal-plant-story">叶子软软嫩嫩的，晒着窗边阳光正开心呢～</p>
+        <p class="plant-care-note" id="modal-plant-care">已经被大家细心照料过啦</p>
+
+        <form id="water-form" class="modal-form">
+          <label class="field-label" id="water-nick-wrap">
+            <span>留个小昵称（选填）</span>
+            <input type="text" id="water-nick-input" maxlength="24" placeholder="例如：路过的小猫">
+          </label>
+          <button type="submit" class="pill-btn primary full" id="btn-submit-water">💧 帮它浇一点水</button>
+        </form>
+      </div>
+    </div>
+  </div>
+
+  <!-- 弹窗 2：小屋通行证（账号登录 / 弥酱门卡注册绑定 / 凭门卡重设密码） -->
+  <div id="modal-auth" class="modal-backdrop" hidden>
+    <div class="modal-card" role="dialog" aria-modal="true" aria-labelledby="modal-auth-title">
+      <div class="modal-head">
+        <h3 id="modal-auth-title">🪪 小屋通行证</h3>
+        <button type="button" class="icon-btn sm modal-close" data-close="modal-auth" aria-label="关闭">✕</button>
+      </div>
+      <div id="auth-logged-in-view" class="auth-logged-box" hidden>
+        <div class="auth-welcome-badge">✨ 已登录小屋通行证</div>
+        <p id="auth-logged-desc">欢迎来弥酱的小屋串门！现在可以直接在白板贴便利贴，浇水也会署上你的名字哦～</p>
+        <button type="button" id="btn-auth-logout" class="pill-btn ghost">退出登录</button>
+      </div>
+      <div id="auth-form-view">
+        <p class="modal-desc">为了防止别人冒用你的 QQ 身份，首次来访请先私聊弥酱发送「<strong>小屋门卡</strong>」领一把专属密钥，绑定自己的账号后以后直接用用户名密码登录就行啦～</p>
+        <div class="auth-mode-tabs" id="auth-mode-tabs">
+          <button type="button" class="mode-tab active" data-auth-mode="login">账号登录</button>
+          <button type="button" class="mode-tab" data-auth-mode="register">门卡注册</button>
+          <button type="button" class="mode-tab" data-auth-mode="reset">重设密码</button>
+        </div>
+        <form id="auth-form" class="modal-form">
+          <div id="auth-login-fields">
+            <label class="field-label">
+              <span>用户名</span>
+              <input type="text" id="auth-login-user" autocomplete="username" maxlength="20" placeholder="输入你注册的用户名">
+            </label>
+            <label class="field-label" style="margin-top:10px;">
+              <span>密码</span>
+              <input type="password" id="auth-login-pass" autocomplete="current-password" maxlength="64" placeholder="输入登录密码">
+            </label>
+          </div>
+          <div id="auth-register-fields" hidden>
+            <label class="field-label">
+              <span>弥酱专属门卡密钥</span>
+              <input type="text" id="auth-reg-key" maxlength="20" placeholder="例如 MI-XXXX-XXXX（私聊弥酱发「小屋门卡」领取）">
+            </label>
+            <label class="field-label" style="margin-top:10px;">
+              <span>设置用户名（2~20 位，勿直接填 QQ 号）</span>
+              <input type="text" id="auth-reg-user" autocomplete="username" maxlength="20" placeholder="给自己起一个好记的登录名">
+            </label>
+            <label class="field-label" style="margin-top:10px;">
+              <span>设置密码（至少 6 位）</span>
+              <input type="password" id="auth-reg-pass" autocomplete="new-password" maxlength="64" placeholder="以后登录小屋用的密码">
+            </label>
+          </div>
+          <div id="auth-reset-fields" hidden>
+            <label class="field-label">
+              <span>弥酱专属门卡密钥</span>
+              <input type="text" id="auth-reset-key" maxlength="20" placeholder="填入私聊弥酱领到的专属密钥 MI-XXXX-XXXX">
+            </label>
+            <label class="field-label" style="margin-top:10px;">
+              <span>设置新密码（至少 6 位）</span>
+              <input type="password" id="auth-reset-pass" autocomplete="new-password" maxlength="64" placeholder="输入新的登录密码">
+            </label>
+          </div>
+          <p class="auth-privacy-tip">🔒 一卡一户安全绑定：门卡密钥仅用于验证熟人身份，网页端绝不展示或保存任何明文 QQ 号。</p>
+          <button type="submit" class="pill-btn primary full" id="btn-submit-auth">登录小屋</button>
+        </form>
+      </div>
+    </div>
+  </div>
+
+  <!-- 弹窗 3：作品 / HTML 小玩具预览 -->
+  <div id="modal-preview" class="modal-backdrop" hidden>
+    <div class="modal-card wide" role="dialog" aria-modal="true" aria-labelledby="modal-preview-title">
+      <div class="modal-head">
+        <h3 id="modal-preview-title">🎨 作品欣赏</h3>
+        <button type="button" class="icon-btn sm modal-close" data-close="modal-preview" aria-label="关闭">✕</button>
+      </div>
+      <div id="modal-preview-body" class="preview-stage-body"></div>
+    </div>
+  </div>
+
+  <script src="./showcase.js"></script>
+</body>
+</html>

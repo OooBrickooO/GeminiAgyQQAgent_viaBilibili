@@ -1,0 +1,1646 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>星见弥 (Hoshimi Neko) 认知与情绪可视化仪表盘</title>
+  <!-- ECharts 5 依赖 -->
+  <script src="https://cdn.jsdelivr.net/npm/echarts@5.5.0/dist/echarts.min.js"></script>
+  <!-- 核心样式与组件解耦样式 -->
+  <link rel="stylesheet" href="/static/css/style.css?v=6.0">
+  <link rel="stylesheet" href="/static/css/components.css?v=6.0">
+</head>
+<body>
+  <!-- 赛博空间粒子星海动态背景 -->
+  <canvas id="starfield-canvas" class="starfield-background"></canvas>
+
+  <div id="app" class="dashboard-layout">
+    
+    <!-- 顶部状态导航栏 -->
+    <header class="top-nav">
+      <div class="nav-left">
+        <div class="bot-avatar-badge">
+          <span class="avatar-star">✨</span>
+          <div class="bot-identity">
+            <h1 class="bot-name"><span id="header-bot-name">星见弥</span> <span class="bot-tag" id="header-bot-tag">Hoshimi Neko</span></h1>
+            <span class="bot-subtitle">连续情绪流与三层记忆认知全景仪表盘</span>
+          </div>
+        </div>
+        <div class="agent-switcher-wrap" id="agent-switcher-dropdown">
+          <button type="button" id="agent-switcher-btn" class="agent-switcher-trigger" aria-haspopup="listbox" aria-expanded="false" title="切换查看的智能体">
+            <span class="agent-dot" id="agent-switcher-dot"></span>
+            <span class="agent-trigger-name" id="agent-switcher-label">星见弥</span>
+            <span class="agent-trigger-id" id="agent-switcher-id">mi</span>
+            <svg class="agent-chevron" viewBox="0 0 20 20" fill="none" aria-hidden="true">
+              <path d="M5.5 7.5L10 12L14.5 7.5" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>
+            </svg>
+          </button>
+          <div id="agent-switcher-menu" class="agent-switcher-menu" role="listbox"></div>
+          <select id="agent-switcher" class="agent-switcher-native-hidden" aria-hidden="true" tabindex="-1"></select>
+        </div>
+      </div>
+
+      <div class="nav-center">
+        <div class="live-status-pill">
+          <span class="pulse-dot"></span>
+          <span id="sys-status-label">核心守护进程</span>
+          <span class="pill-divider">|</span>
+          <span id="sys-mood-badge" class="badge-mood">心境: --</span>
+        </div>
+        <!-- WebSocket 实时推送状态徽标 -->
+        <div id="ws-status-badge" class="ws-badge ws-fallback">
+          <span class="ws-dot"></span>
+          <span>WS 连接中...</span>
+        </div>
+      </div>
+
+      <div class="nav-right">
+        <div class="time-meta">
+          <span id="sys-time">2026-11-02 00:00:00</span>
+          <span id="sys-uptime" class="sub-text">运行时长: 计算中...</span>
+        </div>
+        <div class="refresh-controls">
+          <!-- 纯合成音效切换开关 -->
+          <button id="btn-toggle-sound" class="btn btn-outline" title="切换赛博音效">
+            <span class="icon">🔊</span> <span>音效: 开</span>
+          </button>
+          <button id="btn-toggle-auto-refresh" class="btn btn-outline" title="点击切换自动刷新">
+            <span class="icon">🔄</span> <span id="auto-refresh-text">自动刷新: 开 (5s)</span>
+          </button>
+          <button id="btn-manual-refresh" class="btn btn-primary" title="立刻刷新">
+            刷新
+          </button>
+        </div>
+      </div>
+    </header>
+
+    <!-- 选项卡导航 (含新增的认知与羁绊引力图谱) -->
+    <nav class="tab-bar">
+      <button class="tab-item active" data-tab="tab-overview">
+        <span class="tab-icon">🌟</span> 认知与情绪概览
+      </button>
+      <button class="tab-item" data-tab="tab-graph">
+        <span class="tab-icon">🌌</span> 认知与羁绊拓扑
+      </button>
+      <button class="tab-item" data-tab="tab-affection">
+        <span class="tab-icon">💖</span> 羁绊与好感阶梯
+      </button>
+      <button class="tab-item" data-tab="tab-memory-l3">
+        <span class="tab-icon">🧠</span> L3 永久记忆 (FTS5)
+      </button>
+      <button class="tab-item" data-tab="tab-memory-l2">
+        <span class="tab-icon">⏳</span> L2 温感记忆 (艾宾浩斯)
+      </button>
+      <button class="tab-item" data-tab="tab-whitelist">
+        <span class="tab-icon">🛡️</span> 群聊与白名单管理
+      </button>
+      <button class="tab-item" data-tab="tab-qzone-care">
+        <span class="tab-icon">🔭</span> 空间特关与巡检
+      </button>
+      <button class="tab-item" data-tab="tab-libido">
+        <span class="tab-icon">🔥</span> 性欲面板 (Libido)
+      </button>
+      <button class="tab-item" data-tab="tab-plasticity" style="display:none;">
+        <span class="tab-icon">🧬</span> 性格养成 (Plasticity)
+      </button>
+      <button class="tab-item" data-tab="tab-sandbox" style="display:none;">
+        <span class="tab-icon">🏠</span> 秘密基地 (Room)
+      </button>
+      <button class="tab-item" data-tab="tab-deskpet">
+        <span class="tab-icon">🐾</span> 桌宠与屏幕 (DeskPet)
+      </button>
+      <button class="tab-item" data-tab="tab-logs">
+        <span class="tab-icon">📜</span> 实时审计日志流
+      </button>
+    </nav>
+
+    <!-- 主体容器 -->
+    <main class="main-content">
+
+      <!-- ================= 选项卡 1: 认知与情绪概览 ================= -->
+      <section id="tab-overview" class="tab-panel active">
+        <!-- 统计核心卡片 -->
+        <div class="stats-grid">
+          <div class="stat-card card-glow-pink">
+            <div class="stat-icon">💖</div>
+            <div class="stat-info">
+              <span class="stat-label">宏观心境基调 (Mood)</span>
+              <div class="stat-val-group">
+                <span id="stat-mood-score" class="stat-number">--</span>
+                <span class="stat-unit">/ 100</span>
+              </div>
+              <span id="stat-mood-trend" class="stat-sub">基准线: 60.0 (5h指数半衰期)</span>
+            </div>
+          </div>
+
+          <div class="stat-card card-glow-blue">
+            <div class="stat-icon">🧠</div>
+            <div class="stat-info">
+              <span class="stat-label">L3 永久铭记事实</span>
+              <div class="stat-val-group">
+                <span id="stat-facts-active" class="stat-number">--</span>
+                <span class="stat-unit">条生效中</span>
+              </div>
+              <span id="stat-facts-superseded" class="stat-sub">0 条已迭代历史事实</span>
+            </div>
+          </div>
+
+          <div class="stat-card card-glow-cyan">
+            <div class="stat-icon">⏳</div>
+            <div class="stat-info">
+              <span class="stat-label">L2 中程温感记忆</span>
+              <div class="stat-val-group">
+                <span id="stat-mid-memories" class="stat-number">--</span>
+                <span class="stat-unit">条近期动态</span>
+              </div>
+              <span class="stat-sub">艾宾浩斯温感衰减与闪回</span>
+            </div>
+          </div>
+
+          <div class="stat-card card-glow-purple">
+            <div class="stat-icon">💬</div>
+            <div class="stat-info">
+              <span class="stat-label">FTS5 全量聊天归档</span>
+              <div class="stat-val-group">
+                <span id="stat-chat-archive" class="stat-number">--</span>
+                <span class="stat-unit">条对话原话</span>
+              </div>
+              <span id="stat-tracked-users" class="stat-sub">已追踪 0 位社交对象</span>
+            </div>
+          </div>
+        </div>
+
+        <!-- 情绪可视化核心行 -->
+        <div class="charts-row">
+          <!-- 左侧：24小时心境心电图 -->
+          <div class="glass-card chart-card-large">
+            <div class="card-header">
+              <div class="header-title">
+                <span class="header-icon">📈</span>
+                <h3>心境潮汐与情感心电图 (Mood EKG Timeline)</h3>
+              </div>
+              <span class="card-tag">24h 连续动态</span>
+            </div>
+            <div id="mood-ekg-chart" class="chart-container-large"></div>
+          </div>
+
+          <!-- 右侧：7维细粒度情绪雷达 -->
+          <div class="glass-card chart-card-side">
+            <div class="card-header">
+              <div class="header-title">
+                <span class="header-icon">🕸️</span>
+                <h3>七维微观情绪雷达 (7D Radar)</h3>
+              </div>
+              <span class="card-tag">60min 半衰期</span>
+            </div>
+            <div id="mood-radar-chart" class="chart-container-radar"></div>
+          </div>
+        </div>
+
+        <!-- 详细状态与七维进度行 -->
+        <div class="details-row">
+          <!-- 内心独白与成因卡片 -->
+          <div class="glass-card monologue-card">
+            <div class="card-header">
+              <div class="header-title">
+                <span class="header-icon">💭</span>
+                <h3>此时此刻的第一人称内心来历 (Inner Reason)</h3>
+              </div>
+              <span id="mood-scene-badge" class="badge-scene">场景: 日常陪伴</span>
+            </div>
+            <div class="monologue-content">
+              <div class="quote-symbol">“</div>
+              <p id="mood-last-reason" class="monologue-text">心绪平稳，随顺自然，静静陪在主人身边。</p>
+              <div class="quote-symbol right">”</div>
+            </div>
+            <div class="decay-footer">
+              <div class="decay-meter">
+                <div class="meter-label">
+                  <span>宏观半衰平滑进度 (5h)</span>
+                  <span id="decay-factor-text">衰减比率: 100%</span>
+                </div>
+                <div class="meter-bar-track">
+                  <div id="decay-meter-fill" class="meter-bar-fill" style="width: 100%;"></div>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <!-- 7维微观数值明细条 -->
+          <div class="glass-card dims-card">
+            <div class="card-header">
+              <div class="header-title">
+                <span class="header-icon">📊</span>
+                <h3>微观情绪实时量度 (Micro Dimensions)</h3>
+              </div>
+              <span class="card-tag">0 ~ 100</span>
+            </div>
+            <div id="dims-bars-container" class="dims-bars-grid">
+              <!-- 由 JS 渲染 7 个维度的动态进度条 -->
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- ================= 选项卡 2: 认知与羁绊拓扑图谱 (新特性) ================= -->
+      <section id="tab-graph" class="tab-panel">
+        <div class="glass-card graph-wrapper-card">
+          <div class="card-header">
+            <div class="header-title">
+              <span class="header-icon">🌌</span>
+              <h3>星见弥认知与社交引力网络 (Force-Directed Graph)</h3>
+            </div>
+            <span class="card-tag">支持拖拽、缩放与点击聚焦</span>
+          </div>
+          <div id="mind-graph-chart" class="mind-graph-canvas"></div>
+        </div>
+      </section>
+
+      <!-- ================= 选项卡 3: 羁绊与好感星系 ================= -->
+      <section id="tab-affection" class="tab-panel">
+        <div class="section-toolbar">
+          <div class="tier-summary-badges">
+            <span class="tier-pill tier-pill-bff">💖 挚友 (850+): <b id="count-bff">0</b></span>
+            <span class="tier-pill tier-pill-friend">🤝 朋友稳态区 (500~849): <b id="count-friend">0</b></span>
+            <span class="tier-pill tier-pill-acq">✨ 熟人 (200~499): <b id="count-acq">0</b></span>
+            <span class="tier-pill tier-pill-passerby">🌱 路人 (0~199): <b id="count-passerby">0</b></span>
+            <span class="tier-pill tier-pill-black">⛔ 黑名单: <b id="count-blacklist">0</b></span>
+            <span id="aff-pending-badge" class="tier-pill" style="display:none;border-color:rgba(244,114,182,0.55);color:#f472b6;">💌 待批申请: <b id="count-aff-pending">0</b></span>
+          </div>
+          <div class="filter-controls">
+            <input type="text" id="affection-search-input" class="search-input" placeholder="搜索 QQ 或 昵称...">
+          </div>
+        </div>
+
+        <div class="glass-card" style="padding:0.9rem 1.1rem;margin-bottom:1.1rem;">
+          <div class="search-box-row" style="flex-wrap:wrap;align-items:center;">
+            <span style="font-size:0.85rem;color:#f472b6;font-weight:600;">👑 主人定向调分：</span>
+            <input type="text" id="aff-quick-uid" class="search-input" style="width:155px;" placeholder="目标用户 QQ 号...">
+            <input type="number" step="0.5" id="aff-quick-val" class="search-input" style="width:125px;" placeholder="分值 (如 +20 / -15)">
+            <input type="text" id="aff-quick-reason" class="search-input" style="flex:1;min-width:160px;" placeholder="备注原因（选填）">
+            <button id="btn-aff-quick-delta" class="btn btn-primary">➕/➖ 增减分值</button>
+            <button id="btn-aff-quick-set" class="btn btn-outline">🎯 直接设定</button>
+          </div>
+        </div>
+
+        <div id="affection-users-grid" class="users-grid">
+          <!-- 由 affection_view.js 渲染 -->
+        </div>
+      </section>
+
+      <!-- ================= 选项卡 4: L3 永久记忆 (FTS5) ================= -->
+      <section id="tab-memory-l3" class="tab-panel">
+        <!-- FTS5 毫秒级混合检索模拟器 -->
+        <div class="glass-card search-simulator-card">
+          <div class="card-header">
+            <div class="header-title">
+              <span class="header-icon">⚡</span>
+              <h3>L3 + FTS5 记忆雷达毫秒级检索模拟器</h3>
+            </div>
+            <span id="search-latency-badge" class="badge-latency">耗时: 0.0ms</span>
+          </div>
+          <div class="search-box-row">
+            <input type="text" id="fts-query-input" class="search-input search-input-large" placeholder="输入任意关键词（如：米哈游、大四、约定、技术栈）测试脑内召回...">
+            <button id="btn-run-fts-search" class="btn btn-primary">
+              <span class="icon">🔍</span> 毫秒检索测试
+            </button>
+          </div>
+          <div id="fts-search-result-box" class="search-result-output" style="display: none;">
+            <!-- 检索结果预览 -->
+          </div>
+        </div>
+
+        <!-- 永久事实分类与列表 -->
+        <div class="facts-section-header">
+          <div class="category-pills" id="facts-category-pills">
+            <button class="pill-btn active" data-cat="all">全部事实</button>
+            <button class="pill-btn" data-cat="user_fact">👤 人物画像</button>
+            <button class="pill-btn" data-cat="shared_promise">🤝 专属约定</button>
+            <button class="pill-btn" data-cat="group_meme">🎉 群共同记忆/群梗</button>
+            <button class="pill-btn" data-cat="milestone">🏆 情感里程碑</button>
+          </div>
+          <div class="facts-status-select">
+            <label>状态过滤：</label>
+            <select id="facts-status-filter" class="select-dropdown">
+              <option value="all">全部状态</option>
+              <option value="active" selected>生效中 (Active)</option>
+              <option value="superseded">已迭代历史 (Superseded)</option>
+            </select>
+          </div>
+        </div>
+
+        <div id="facts-list-container" class="facts-grid">
+          <!-- 由 memory_view.js 渲染 -->
+        </div>
+      </section>
+
+      <!-- ================= 选项卡 5: L2 温感记忆 (艾宾浩斯) ================= -->
+      <section id="tab-memory-l2" class="tab-panel">
+        <div class="glass-card intro-banner">
+          <div class="banner-icon">🌊</div>
+          <div class="banner-text">
+            <h4>L2 中程温感记忆机制 (Ebbinghaus Decay)</h4>
+            <p>基于艾宾浩斯遗忘半衰期公式 \( A(t) = A_0 \cdot 2^{-\Delta t / H} \)。刚发生或高频被成功闪回强化的记忆呈温暖高亮；随着时间推移自然冷却淡出，确保对话真实有温度且不累赘。</p>
+          </div>
+        </div>
+
+        <div id="mid-term-list-container" class="mid-term-grid">
+          <!-- 由 memory_view.js 渲染 -->
+        </div>
+      </section>
+
+      <!-- ================= 选项卡 6: 群聊与白名单管理 ================= -->
+      <section id="tab-whitelist" class="tab-panel">
+        <div class="section-toolbar">
+          <div class="tier-summary-badges">
+            <span class="tier-pill tier-pill-acq">🟢 已启用活跃群: <b id="wl-count-active">0</b></span>
+            <span class="tier-pill tier-pill-friend">📋 已识别总群数: <b id="wl-count-total">0</b></span>
+            <span class="tier-pill tier-pill-bff">🤖 免压群Bot: <b id="wl-count-bots">0</b></span>
+            <span id="wl-napcat-status" class="card-tag">同步中...</span>
+          </div>
+          <div class="filter-controls">
+            <input type="text" id="whitelist-group-search" class="search-input" placeholder="过滤群名或群号...">
+          </div>
+        </div>
+
+        <div class="wl-layout-grid">
+          <!-- 左侧：QQ 群活跃白名单开关矩阵 -->
+          <div class="glass-card wl-panel-card">
+            <div class="card-header">
+              <div class="header-title">
+                <span class="header-icon">💬</span>
+                <h3>QQ 群活跃与呼吸冒泡白名单 (allowed_groups.json)</h3>
+              </div>
+              <span class="card-tag">热更新秒级生效</span>
+            </div>
+            <div class="search-box-row wl-input-row">
+              <input type="text" id="input-add-whitelist-group" class="search-input search-input-large" placeholder="手动输入新 QQ 群号加入活跃白名单...">
+              <button id="btn-add-whitelist-group" class="btn btn-primary">
+                <span class="icon">➕</span> 添加群白名单
+              </button>
+            </div>
+            <div id="whitelist-groups-grid" class="wl-groups-list">
+              <!-- 由 whitelist_view.js 渲染 -->
+            </div>
+          </div>
+
+          <!-- 右侧：群内第三方 Bot 免压白名单管理 -->
+          <div class="glass-card wl-panel-card">
+            <div class="card-header">
+              <div class="header-title">
+                <span class="header-icon">🤖</span>
+                <h3>群内第三方 Bot 免压白名单 (bot_whitelist.json)</h3>
+              </div>
+              <span class="card-tag">防人机互聊套娃</span>
+            </div>
+            <p class="wl-panel-desc">加入免压白名单的群内其他机器人发言将不计入社交熵话题压力，且达到软上限后不再被其 @ 唤醒。</p>
+            <div class="search-box-row wl-input-row">
+              <input type="text" id="input-bot-whitelist-target" class="search-input" style="flex:1;" placeholder="Bot 的 QQ 号或群内昵称...">
+              <input type="text" id="input-bot-whitelist-name" class="search-input" style="width:140px;" placeholder="备注名 (选填)">
+              <button id="btn-add-bot-whitelist" class="btn btn-primary">
+                <span class="icon">➕</span> 加入免压
+              </button>
+            </div>
+            <div id="bot-whitelist-grid" class="wl-bots-list">
+              <!-- 由 whitelist_view.js 渲染 -->
+            </div>
+          </div>
+        </div>
+
+        <!-- 双姐妹私聊悄悄话与差异化互动小看板 (V5.6) -->
+        <div class="glass-card wl-panel-card sister-board-card" style="margin-top: 20px;">
+          <div class="card-header">
+            <div class="header-title">
+              <span class="header-icon">🌸</span>
+              <h3>双姐妹三轮悄悄话 & 差异化分工看板</h3>
+            </div>
+            <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+              <span class="tier-pill tier-pill-bff">💬 今日私聊: <b id="sister-today-count">0 / 6</b></span>
+              <span class="tier-pill tier-pill-friend" id="sister-cooldown-pill">⏱️ 冷却: 检测中...</span>
+              <span class="tier-pill tier-pill-acq">🔁 每场轮次: <b id="sister-max-rounds">3 轮</b></span>
+            </div>
+          </div>
+
+          <div class="sister-tuning-strip" id="sister-tuning-strip">
+            <span class="sister-tune-chip">🫁 群冒泡倍率: <b id="sister-tune-breathe">--</b></span>
+            <span class="sister-tune-chip">📊 群压力阈值: <b id="sister-tune-pressure">--</b></span>
+            <span class="sister-tune-chip">⏳ 群防抖: <b id="sister-tune-debounce">--</b></span>
+            <span class="sister-tune-chip">📖 空间日记窗: <b id="sister-tune-diary">--</b></span>
+            <span class="sister-tune-chip">🎯 触发指标: <b>A 情绪 · B 复盘 · D 茶话会</b></span>
+          </div>
+
+          <div class="sister-kw-row" id="sister-keywords-bar"></div>
+
+          <div class="search-box-row wl-input-row">
+            <input type="text" id="input-sister-chat-topic" class="search-input" style="flex:1;" placeholder="可选：输入想让她们私聊的话题引子（留空则自动按当下心情/近期记忆起头）...">
+            <button id="btn-trigger-sister-chat" class="btn btn-primary">
+              <span class="icon">🌸</span> 立即触发一次三轮姐妹私聊
+            </button>
+          </div>
+          <div id="sister-trigger-feedback" class="sister-feedback-msg"></div>
+
+          <div id="sister-recent-sessions-list" class="wl-bots-list" style="max-height:220px;">
+            <!-- 由 whitelist_view.js 渲染 -->
+          </div>
+        </div>
+
+        <!-- 局部对话通道 Low 强度开关面板 (1C + L1) -->
+        <div class="glass-card wl-panel-card" style="margin-top: 20px;">
+          <div class="card-header">
+            <div class="header-title">
+              <span class="header-icon">⚡</span>
+              <h3>局部对话 Low 强度开关（默认全频道 Medium / High，仅作用于开启的单个对话）</h3>
+            </div>
+            <div style="display:flex;align-items:center;gap:10px;">
+              <span class="card-tag">当前已开启: <b id="low-effort-enabled-count">0</b> 个对话</span>
+              <button id="btn-clear-all-low-effort" class="btn btn-sm btn-outline">一键全部恢复默认</button>
+            </div>
+          </div>
+          <p class="wl-panel-desc">仅作用于前台对话的局部通道（例如仅对某个私聊或指定群开启强制 low，其他群聊、私聊及后台任务不受影响）。也可由主人在对应聊天窗口直接发送「开启low / 关闭low / low状态」。</p>
+          <div class="search-box-row wl-input-row">
+            <input type="text" id="input-low-effort-chatid" class="search-input" style="flex:1;" placeholder="手动指定通道 ID（如 private_YOUR_MASTER_QQ 或 group_123456）...">
+            <input type="text" id="input-low-effort-label" class="search-input" style="width:160px;" placeholder="备注名 (选填)">
+            <button id="btn-enable-low-effort" class="btn btn-primary">
+              <span class="icon">⚡</span> 开启局部 Low
+            </button>
+          </div>
+          <div id="low-effort-channels-grid" class="wl-groups-list">
+            <!-- 由 whitelist_view.js 渲染 -->
+          </div>
+        </div>
+      </section>
+
+      <!-- ================= 选项卡 7: QQ 空间特别关注与巡检 ================= -->
+      <section id="tab-qzone-care" class="tab-panel">
+        <div class="section-toolbar">
+          <div class="tier-summary-badges">
+            <span class="tier-pill tier-pill-bff">⭐ 生效特关: <b id="qc-count-total">0</b></span>
+            <span class="tier-pill tier-pill-friend">💖 挚友自动特关: <b id="qc-count-bff">0</b></span>
+            <span class="tier-pill tier-pill-acq">📌 手动/弥酱自加: <b id="qc-count-manual">0</b></span>
+            <span id="qc-today-slots" class="card-tag">今日待巡检</span>
+          </div>
+          <div class="filter-controls">
+            <input type="text" id="qzone-candidate-search" class="search-input" placeholder="过滤候选好友昵称或QQ...">
+          </div>
+        </div>
+
+        <div class="wl-layout-grid">
+          <div class="glass-card wl-panel-card">
+            <div class="card-header">
+              <div class="header-title">
+                <span class="header-icon">⭐</span>
+                <h3>空间特别关注（特关）名单</h3>
+              </div>
+              <span class="card-tag">主人、自家姐妹与挚友(>=850)默认开启</span>
+            </div>
+            <div class="search-box-row wl-input-row">
+              <input type="text" id="input-qzone-care-uid" class="search-input" style="width:150px;" placeholder="好友 QQ 号...">
+              <input type="text" id="input-qzone-care-nick" class="search-input" style="width:120px;" placeholder="昵称备注">
+              <input type="text" id="input-qzone-care-reason" class="search-input" style="flex:1;" placeholder="加入特关理由（选填）">
+              <button id="btn-add-qzone-care" class="btn btn-primary">
+                <span class="icon">➕</span> 加入特关
+              </button>
+            </div>
+            <div id="qzone-care-list" class="wl-bots-list">
+              <!-- 由 qzone_care_view.js 渲染 -->
+            </div>
+          </div>
+
+          <div class="glass-card wl-panel-card">
+            <div class="card-header">
+              <div class="header-title">
+                <span class="header-icon">🔭</span>
+                <h3>候选熟人快捷特关与巡检足迹</h3>
+              </div>
+              <span class="card-tag">00:00~06:00 静默</span>
+            </div>
+            <p class="wl-panel-desc">每日 08:30 / 14:30 / 20:30 三档巡检：特关好友每轮必看，熟人(>=200)每轮抽样追踪；生病低落动态绝不点赞。</p>
+            <div id="qzone-candidate-list" class="wl-bots-list" style="max-height:240px;overflow-y:auto;margin-bottom:14px;">
+              <!-- 由 qzone_care_view.js 渲染 -->
+            </div>
+            <div class="card-header" style="margin-top:8px;">
+              <div class="header-title">
+                <span class="header-icon">📜</span>
+                <h3>最近空间巡检日志</h3>
+              </div>
+            </div>
+            <div id="qzone-patrol-logs" class="wl-bots-list" style="max-height:220px;overflow-y:auto;">
+              <!-- 由 qzone_care_view.js 渲染 -->
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- ================= 选项卡 8: 性欲面板 (dsh-libido-panel 0和谐原生版) ================= -->
+      <section id="tab-libido" class="tab-panel">
+        <div class="section-toolbar">
+          <div class="tier-summary-badges">
+            <span class="tier-pill tier-pill-bff">🔥 当前数值: <b id="libido-val-num">--</b> / 100</span>
+            <span class="tier-pill tier-pill-friend">🎭 当前档位: <b id="libido-tier-badge">--</b></span>
+            <span class="tier-pill tier-pill-acq">🌙 周期: <b id="libido-season-badge">--</b></span>
+            <span class="tier-pill">🔓 已授权人数: <b id="libido-users-count">1</b></span>
+          </div>
+          <div class="filter-controls" style="display:flex;gap:14px;align-items:center;">
+            <label style="display:flex;align-items:center;gap:6px;cursor:pointer;">
+              <input type="checkbox" id="chk-libido-global-enabled" checked> <span>启用面板</span>
+            </label>
+            <label style="display:flex;align-items:center;gap:6px;cursor:pointer;">
+              <input type="checkbox" id="chk-libido-private-only" checked> <span>仅私聊生效 (防群泄露)</span>
+            </label>
+          </div>
+        </div>
+
+        <div class="wl-layout-grid">
+          <!-- 左侧：实时曲线 + 快捷控制 + 实时提示词预览 -->
+          <div class="glass-card wl-panel-card">
+            <div class="card-header">
+              <div class="header-title">
+                <span class="header-icon">📈</span>
+                <h3>72 小时波动曲线与快捷控制</h3>
+              </div>
+              <span class="card-tag">0和谐原版规则</span>
+            </div>
+            <div id="libido-curve-chart" style="width:100%;height:230px;margin-bottom:14px;"></div>
+
+            <div class="search-box-row wl-input-row" style="flex-wrap:wrap;gap:8px;">
+              <input type="number" id="input-libido-set-val" class="search-input" style="width:110px;" min="0" max="100" placeholder="设值 0-100">
+              <button id="btn-libido-set-val" class="btn btn-primary">直接调值</button>
+              <button id="btn-libido-resolve" class="btn btn-outline">✨ 解决一次 (归位)</button>
+              <button id="btn-libido-wake" class="btn btn-outline">🌅 手动记睡醒</button>
+            </div>
+
+            <div style="margin:10px 0 6px;font-size:13px;opacity:0.85;">快捷触发事件（同日正向 100%→75%→50%→25% 递减）：</div>
+            <div id="libido-preset-buttons" style="display:flex;flex-wrap:wrap;gap:8px;margin-bottom:14px;"></div>
+
+            <div class="search-box-row wl-input-row" style="gap:8px;">
+              <input type="number" id="input-libido-baseline" class="search-input" style="width:95px;" min="0" max="100" title="初始值 baseline" placeholder="初始值">
+              <input type="number" id="input-libido-season-day" class="search-input" style="width:95px;" min="1" max="28" title="发情期每月起始日" placeholder="周期起始日">
+              <input type="number" id="input-libido-season-len" class="search-input" style="width:80px;" min="1" max="7" title="持续天数" placeholder="天数">
+              <button id="btn-libido-save-settings" class="btn btn-sm btn-outline">保存周期/初始值</button>
+            </div>
+
+            <div style="margin-top:12px;">
+              <div style="font-size:13px;opacity:0.85;margin-bottom:6px;">📡 当前实时注入给模型的指令预览（仅对已授权用户生效）：</div>
+              <pre id="libido-moodline-preview" style="background:rgba(0,0,0,0.28);padding:10px 12px;border-radius:10px;white-space:pre-wrap;font-size:12.5px;line-height:1.55;margin:0;"></pre>
+            </div>
+          </div>
+
+          <!-- 右侧：开放权限白名单开关 + 事件账本 -->
+          <div class="glass-card wl-panel-card">
+            <div class="card-header">
+              <div class="header-title">
+                <span class="header-icon">🔐</span>
+                <h3>允许开放用户白名单（仅开启者可见与生效）</h3>
+              </div>
+              <span class="card-tag">热更新秒生效</span>
+            </div>
+            <p class="wl-panel-desc">默认仅对你本人（主人）开放；下方可为指定好友 QQ 单独开关权限，未开启者与普通群聊 100% 不可见、不触发。</p>
+            <div class="search-box-row wl-input-row">
+              <input type="text" id="input-libido-add-uid" class="search-input" style="flex:1;" placeholder="手动输入允许开放的好友 QQ 号...">
+              <input type="text" id="input-libido-add-label" class="search-input" style="width:120px;" placeholder="备注名(选填)">
+              <button id="btn-libido-add-user" class="btn btn-primary">➕ 开放权限</button>
+            </div>
+            <div id="libido-users-list" class="wl-bots-list" style="max-height:260px;overflow-y:auto;margin-bottom:14px;"></div>
+
+            <div class="card-header" style="margin-top:8px;">
+              <div class="header-title">
+                <span class="header-icon">🧾</span>
+                <h3>近期状态事件账本</h3>
+              </div>
+            </div>
+            <div id="libido-events-list" class="wl-bots-list" style="max-height:220px;overflow-y:auto;"></div>
+          </div>
+        </div>
+      </section>
+
+      <!-- ================= 选项卡 8.2: 性格养成与可塑性控制台 (V5.7) ================= -->
+      <section id="tab-plasticity" class="tab-panel">
+        <div id="pl-toast" class="pl-toast" role="status" aria-live="polite"></div>
+
+        <div class="pl-toolbar">
+          <div class="tier-summary-badges">
+            <span class="tier-pill tier-pill-bff">🧬 模式: <b id="pl-mode-badge">全自动生长</b></span>
+            <span class="tier-pill tier-pill-friend">🫧 待结算印象: <b id="pl-pending-badge">0 / 4</b></span>
+            <span class="tier-pill tier-pill-acq">📈 累计演化: <b id="pl-evo-count-badge">0 次</b></span>
+            <span class="tier-pill tier-pill-stranger">🛡️ 拦截 &lt;500 路人/熟人: <b id="pl-blocked-badge">0 次</b></span>
+          </div>
+
+          <div class="pl-controls-bar">
+            <label style="display:flex;align-items:center;gap:6px;cursor:pointer;font-weight:600;color:#f472b6;">
+              <input type="checkbox" id="chk-pl-enabled" checked> <span>启用性格养成</span>
+            </label>
+            <select id="sel-pl-mode" class="select-dropdown" title="切换生长结算方式">
+              <option value="auto">全自动生长（随时可回滚）</option>
+              <option value="approval">提案审批（批准后生效）</option>
+            </select>
+            <button id="btn-pl-settle-now" class="btn btn-primary">✨ 立即结算演化</button>
+            <button id="btn-pl-reset-all" class="btn btn-sm btn-outline">↺ 全部重置</button>
+          </div>
+        </div>
+
+        <!-- 审批模式下的待审提案横幅 -->
+        <div id="pl-proposal-banner" class="pl-proposal-banner">
+          <div class="pl-proposal-top">
+            <span class="pl-proposal-title">📋 待审批性格演化提案（审批通过后才写入当前性格，驳回则清空本批印象）</span>
+            <div style="display:flex;gap:8px;">
+              <button id="btn-pl-approve-proposal" class="btn btn-sm btn-primary">✅ 批准生效</button>
+              <button id="btn-pl-reject-proposal" class="btn btn-sm btn-outline">✖ 驳回丢弃</button>
+            </div>
+          </div>
+          <div id="pl-proposal-detail"></div>
+        </div>
+
+        <div class="wl-layout-grid">
+          <!-- 左侧：双多边形雷达图 + 6 维滑块 + 参数设置 + 实时 Prompt 预览 -->
+          <div style="display:flex;flex-direction:column;gap:1.15rem;">
+            <div class="glass-card wl-panel-card">
+              <div class="card-header">
+                <div class="header-title">
+                  <span class="header-icon">🕸️</span>
+                  <h3>性格演化雷达与 6 维宽幅坐标</h3>
+                </div>
+                <button id="btn-pl-reset-traits" class="btn btn-sm btn-outline">↺ 轴归基准</button>
+              </div>
+              <p class="wl-panel-desc">仅朋友 (≥500)、挚友、姐妹与主人可推动她的长期性格大幅演化；单轴可随时加锁防止漂移，拖动滑块即可实时微调。</p>
+              <div id="pl-radar-chart" class="pl-radar-box"></div>
+              <div id="pl-sliders-list" class="pl-sliders-list"></div>
+            </div>
+
+            <div class="glass-card wl-panel-card">
+              <div class="card-header">
+                <div class="header-title">
+                  <span class="header-icon">🎛️</span>
+                  <h3>养成动力学参数与实时上下文预览</h3>
+                </div>
+                <button id="btn-pl-save-settings" class="btn btn-sm btn-primary">💾 保存参数</button>
+              </div>
+              <div class="pl-settings-grid">
+                <label class="pl-field">
+                  <span>成长倍率 (plasticity_rate)</span>
+                  <input type="number" step="0.1" min="0" max="100" id="inp-pl-rate" class="search-input" value="1.0">
+                </label>
+                <label class="pl-field">
+                  <span>单次结算单轴最大步长</span>
+                  <input type="number" step="0.5" min="0" max="100" id="inp-pl-max-step" class="search-input" value="8.0">
+                </label>
+                <label class="pl-field">
+                  <span>自动结算累积印象阈值</span>
+                  <input type="number" min="1" max="40" id="inp-pl-threshold" class="search-input" value="4">
+                </label>
+                <label class="pl-field">
+                  <span>私聊纯净长滑窗条数</span>
+                  <input type="number" min="1" max="100" id="inp-pl-window" class="search-input" value="22">
+                </label>
+              </div>
+              <div style="margin-top:6px;">
+                <div style="font-size:12.5px;color:var(--text-secondary);margin-bottom:6px;">📡 当前实时注入给模型的养成上下文与高光语感预览（安全自愈模式会自动物理剥离）：</div>
+                <pre id="pl-prompt-preview" class="pl-preview-pre">加载中...</pre>
+              </div>
+            </div>
+          </div>
+
+          <!-- 右侧：Living Persona 画像 + 高光原话范例库 + 影响力来源 + 演化快照时间轴 -->
+          <div style="display:flex;flex-direction:column;gap:1.15rem;">
+            <div class="glass-card wl-panel-card">
+              <div class="card-header">
+                <div class="header-title">
+                  <span class="header-icon">📝</span>
+                  <h3>Living Persona 动态养成画像</h3>
+                </div>
+                <span class="card-tag">热更新秒生效</span>
+              </div>
+              <div class="pl-section-tabs">
+                <button type="button" class="pl-sec-tab active" data-section="personality_traits">性格特征</button>
+                <button type="button" class="pl-sec-tab" data-section="speaking_habits">说话习惯</button>
+                <button type="button" class="pl-sec-tab" data-section="evolving_interests">养成兴趣</button>
+                <button type="button" class="pl-sec-tab" data-section="relational_stances">分对象默契</button>
+              </div>
+              <div class="search-box-row wl-input-row">
+                <input type="text" id="inp-pl-narrative-key" class="search-input" style="width:140px;display:none;" placeholder="master/sister/user:QQ">
+                <input type="text" id="inp-pl-narrative-text" class="search-input" style="flex:1;" placeholder="添加一条新的养成描述（回车直接提交）...">
+                <button id="btn-pl-add-narrative" class="btn btn-sm btn-primary">➕ 添加</button>
+              </div>
+              <div id="pl-narrative-list" class="pl-narrative-list"></div>
+            </div>
+
+            <div class="glass-card wl-panel-card">
+              <div class="card-header">
+                <div class="header-title">
+                  <span class="header-icon">💬</span>
+                  <h3>高光原话语感范例库 (ICL 锚点)</h3>
+                </div>
+                <div style="display:flex;align-items:center;gap:8px;">
+                  <span class="card-tag" id="pl-exemplars-count">0 / 24</span>
+                  <button id="btn-pl-toggle-ex-form" class="btn btn-sm btn-outline">➕ 录入神回复</button>
+                </div>
+              </div>
+              <div id="pl-add-ex-form" class="pl-add-ex-form">
+                <div class="wl-input-row" style="flex-wrap:wrap;">
+                  <select id="sel-pl-ex-scene" class="select-dropdown" style="width:120px;">
+                    <option value="general">通用语感</option>
+                    <option value="private">指定私聊</option>
+                    <option value="group">指定群聊</option>
+                  </select>
+                  <input type="text" id="inp-pl-ex-target" class="search-input" style="flex:1;min-width:120px;" placeholder="通用范例无需填对象ID" disabled>
+                  <input type="text" id="inp-pl-ex-speaker" class="search-input" style="width:95px;" value="主人" placeholder="对方称呼">
+                  <input type="text" id="inp-pl-ex-vibe" class="search-input" style="width:110px;" placeholder="语感标签">
+                </div>
+                <input type="text" id="inp-pl-ex-user" class="search-input" placeholder="对方说的原话...">
+                <input type="text" id="inp-pl-ex-bot" class="search-input" placeholder="她的回复原话...">
+                <div style="display:flex;justify-content:space-between;align-items:center;">
+                  <label style="display:flex;align-items:center;gap:6px;font-size:12.5px;cursor:pointer;">
+                    <input type="checkbox" id="chk-pl-ex-pin" checked> <span>📌 录入并置顶（永不自动淘汰）</span>
+                  </label>
+                  <button id="btn-pl-submit-ex" class="btn btn-sm btn-primary">收录范例</button>
+                </div>
+              </div>
+              <div id="pl-exemplars-list" class="pl-exemplars-list"></div>
+            </div>
+
+            <div class="glass-card wl-panel-card">
+              <div class="card-header">
+                <div class="header-title">
+                  <span class="header-icon">🌟</span>
+                  <h3>性格影响力贡献榜（朋友 ≥500 门禁）</h3>
+                </div>
+                <span class="card-tag">主人 2.5x · 姐妹/挚友 1.5x · 朋友 1.0x</span>
+              </div>
+              <div id="pl-contrib-list" class="pl-contrib-list"></div>
+            </div>
+
+            <div class="glass-card wl-panel-card">
+              <div class="card-header">
+                <div class="header-title">
+                  <span class="header-icon">🕰️</span>
+                  <h3>演化时间轴与可逆快照回滚</h3>
+                </div>
+                <span class="card-tag">自动快照保护</span>
+              </div>
+              <div id="pl-timeline-list" class="pl-timeline-list"></div>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- ================= 选项卡 8.4: 弥酱的秘密基地 / 电子小屋 & 离线创意工坊 (V5.8 + V5.9) ================= -->
+      <section id="tab-sandbox" class="tab-panel">
+        <div class="sb-subnav">
+          <div class="sb-subnav-tabs">
+            <button type="button" class="sb-subnav-btn active" data-sb-subview="room">🏠 电子小屋 (B 侧状态机)</button>
+            <button type="button" class="sb-subnav-btn" data-sb-subview="studio">🎨 离线创意工坊 (A 侧 bwrap)</button>
+            <button type="button" class="sb-subnav-btn" data-sb-subview="showcase">🌐 公网展馆 (阿里云 V6.0)</button>
+          </div>
+          <span class="card-tag">A/B 合体沙盒 · 0 隐私泄露</span>
+        </div>
+
+        <div id="sb-feedback-toast" class="sb-feedback-toast"></div>
+
+        <!-- 子视图 1: 电子小屋 (B 侧) -->
+        <div id="sb-subview-room" class="sb-subview active">
+        <div class="section-toolbar">
+          <div class="tier-summary-badges">
+            <span class="tier-pill tier-pill-bff">🏠 状态: <b id="sb-badge-activity">--</b></span>
+            <span class="tier-pill tier-pill-friend">💡 灯光: <b id="sb-badge-light">--</b></span>
+            <span class="tier-pill tier-pill-acq">🌤️ 天气: <b id="sb-badge-weather">--</b></span>
+            <span class="tier-pill sb-unseen-pill" id="sb-unseen-pill">📬 未读留言: <b id="sb-badge-unseen">0</b></span>
+            <span class="tier-pill">🛡️ 已拦陌生人: <b id="sb-badge-blocked">0</b></span>
+            <span class="tier-pill">✨ 今日自主: <b id="sb-badge-ambient">0 / 2</b></span>
+          </div>
+          <div class="filter-controls" style="display:flex;gap:8px;flex-wrap:wrap;">
+            <button id="btn-sb-toggle-public" class="btn btn-sm btn-outline">👀 预览群友公网视角</button>
+            <button id="btn-sb-ambient-tick" class="btn btn-sm btn-outline">✨ 触发一次小屋日常</button>
+            <button id="btn-sb-mark-seen" class="btn btn-sm btn-primary">✓ 全部标为已读</button>
+          </div>
+        </div>
+
+        <!-- 群友公网只读快照预览抽屉 (Stage 4 对外安全核验) -->
+        <div id="sb-public-drawer" class="glass-card sb-public-drawer">
+          <div class="card-header">
+            <div class="header-title">
+              <span class="header-icon">🌐</span>
+              <h3>群友公网只读视角预览 (/api/sandbox/public · 已脱敏 QQ 与仅主人内容)</h3>
+            </div>
+            <span class="card-tag">0 隐私泄露校验</span>
+          </div>
+          <div id="sb-public-summary" class="sb-public-summary"></div>
+          <pre id="sb-public-json" class="sb-public-json">{}</pre>
+        </div>
+
+        <!-- 顶部主区：2D 动态小屋舞台 + 窗台猫薄荷与权限设置 -->
+        <div class="sb-hero-grid">
+          <div class="glass-card">
+            <div class="card-header">
+              <div class="header-title">
+                <span class="header-icon">🏠</span>
+                <h3>星见弥的电子小屋 · 实时实景与氛围切换</h3>
+              </div>
+              <span class="card-tag">B 侧情绪栖息地</span>
+            </div>
+
+            <div id="sb-room-stage" class="sb-stage light-warm weather-clear">
+              <div class="sb-stage-top">
+                <div class="sb-window-frame">
+                  <div class="sb-window-sky" id="sb-stage-weather-text">☀️ 晴朗微风</div>
+                  <div class="sb-window-sill">
+                    <span id="sb-stage-sill-plant">🌰 种子 · 75%水</span>
+                  </div>
+                </div>
+                <div class="sb-mi-presence">
+                  <div class="sb-mi-avatar" id="sb-stage-mi-icon">🎨</div>
+                  <div class="sb-mi-speech">
+                    <div class="sb-mi-state-title" id="sb-stage-mi-title">星见弥 · 书桌涂鸦</div>
+                    <div class="sb-mi-state-text" id="sb-stage-mi-text">正在小屋里放松~</div>
+                  </div>
+                </div>
+              </div>
+              <div class="sb-stage-bottom">
+                <div class="sb-bgm-chip">
+                  <span id="sb-stage-bgm-disc" class="sb-bgm-disc">💿</span>
+                  <span id="sb-stage-bgm-text">未播放 BGM</span>
+                </div>
+                <div id="sb-stage-mini-shelf" class="sb-mini-shelf"></div>
+              </div>
+            </div>
+
+            <div id="sb-scene-controls" class="sb-scene-controls">
+              <div class="sb-chip-group">
+                <span class="sb-chip-label">活动</span>
+                <button type="button" class="sb-chip-btn" data-scene-field="activity" data-scene-val="desk_drawing">🎨 书桌涂鸦</button>
+                <button type="button" class="sb-chip-btn" data-scene-field="activity" data-scene-val="catbed_nap">😴 猫窝打盹</button>
+                <button type="button" class="sb-chip-btn" data-scene-field="activity" data-scene-val="window_gazing">🪟 窗边发呆</button>
+                <button type="button" class="sb-chip-btn" data-scene-field="activity" data-scene-val="music_chilling">🎧 听歌放空</button>
+                <button type="button" class="sb-chip-btn" data-scene-field="activity" data-scene-val="gaming_chill">🎮 摸鱼打游戏</button>
+                <button type="button" class="sb-chip-btn" data-scene-field="activity" data-scene-val="bili_surfing">📺 刷B站手账</button>
+                <button type="button" class="sb-chip-btn" data-scene-field="activity" data-scene-val="sleeping">💤 关灯睡觉</button>
+              </div>
+              <div class="sb-chip-group">
+                <span class="sb-chip-label">灯光</span>
+                <button type="button" class="sb-chip-btn" data-scene-field="lighting" data-scene-val="warm">💡 暖黄台灯</button>
+                <button type="button" class="sb-chip-btn" data-scene-field="lighting" data-scene-val="nightlamp">🌙 小夜灯</button>
+                <button type="button" class="sb-chip-btn" data-scene-field="lighting" data-scene-val="neon">🌈 赛博霓虹</button>
+                <button type="button" class="sb-chip-btn" data-scene-field="lighting" data-scene-val="off">🌑 熄灯</button>
+                <span class="sb-chip-label" style="margin-left:8px;">天气</span>
+                <button type="button" class="sb-chip-btn" data-scene-field="weather" data-scene-val="clear">☀️ 晴</button>
+                <button type="button" class="sb-chip-btn" data-scene-field="weather" data-scene-val="rain">🌧️ 雨</button>
+                <button type="button" class="sb-chip-btn" data-scene-field="weather" data-scene-val="cloudy">☁️ 阴</button>
+                <button type="button" class="sb-chip-btn" data-scene-field="weather" data-scene-val="starry">✨ 星空</button>
+              </div>
+              <div class="sb-inline-row">
+                <input type="text" id="input-sb-activity-text" class="search-input" style="flex:1.4;min-width:180px;" placeholder="自定义弥酱此刻在做什么...">
+                <input type="text" id="input-sb-bgm-title" class="search-input" style="flex:1;min-width:130px;" placeholder="BGM 曲名">
+                <input type="text" id="input-sb-bgm-artist" class="search-input" style="flex:0.8;min-width:110px;" placeholder="歌手 (选填)">
+                <button id="btn-sb-save-scene-extra" class="btn btn-sm btn-primary">💾 更新</button>
+              </div>
+            </div>
+          </div>
+
+          <div class="glass-card">
+            <div class="card-header">
+              <div class="header-title">
+                <span class="header-icon">🌿</span>
+                <h3>窗台猫薄荷 & 小屋权限</h3>
+              </div>
+              <span class="card-tag">熟人 ≥ 200 可互动</span>
+            </div>
+
+            <div class="sb-plant-hero">
+              <div id="sb-plant-icon" class="sb-plant-icon">🌰</div>
+              <div style="min-width:0;flex:1;">
+                <div id="sb-plant-name" class="sb-entry-title">窗台猫薄荷 · Lv.0 种子</div>
+                <div id="sb-plant-sub" class="sb-log-meta">累计浇水 0 次</div>
+              </div>
+            </div>
+
+            <div class="sb-plant-bars">
+              <div class="sb-bar-row">
+                <div class="sb-bar-meta"><span>💧 水分值 (每日自然 -7)</span><b id="sb-plant-hydration-val">0%</b></div>
+                <div class="sb-bar-track"><div id="sb-plant-hydration-bar" class="sb-bar-fill is-hydration" style="width:0%;"></div></div>
+              </div>
+              <div class="sb-bar-row">
+                <div class="sb-bar-meta"><span>🌱 成长经验 (每 100 升阶)</span><b id="sb-plant-growth-val">0 / 100</b></div>
+                <div class="sb-bar-track"><div id="sb-plant-growth-bar" class="sb-bar-fill is-growth" style="width:0%;"></div></div>
+              </div>
+            </div>
+
+            <button id="btn-sb-water-plant" class="btn btn-primary" style="width:100%;">💧 给窗台猫薄荷浇水 (+22水分 / +25成长)</button>
+
+            <div class="sb-settings-divider">
+              <div style="display:flex;flex-direction:column;gap:0.6rem;">
+                <label style="display:flex;align-items:center;gap:8px;cursor:pointer;font-size:0.84rem;">
+                  <input type="checkbox" id="chk-sb-room-enabled" checked>
+                  <span>启用电子小屋互动与每日自主生活循环</span>
+                </label>
+                <div class="sb-inline-row">
+                  <label style="font-size:0.78rem;color:var(--text-secondary);">群友门槛≥
+                    <input type="number" id="input-sb-min-affection" class="search-input" style="width:78px;margin-left:4px;" min="200" max="1000" value="200">
+                  </label>
+                  <label style="font-size:0.78rem;color:var(--text-secondary);">每日自主上限
+                    <input type="number" id="input-sb-daily-limit" class="search-input" style="width:66px;margin-left:4px;" min="0" max="10" value="2">
+                  </label>
+                  <button id="btn-sb-save-settings" class="btn btn-sm btn-outline">保存设置</button>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <!-- 中区：白板便利贴 + 照片墙/灵感软木板 -->
+        <div class="sb-two-col">
+          <div class="glass-card">
+            <div class="card-header">
+              <div class="header-title">
+                <span class="header-icon">📝</span>
+                <h3>白板便利贴 (Whiteboard)</h3>
+              </div>
+              <span id="sb-count-notes" class="card-tag">0 张</span>
+            </div>
+            <div class="sb-inline-row" style="margin-bottom:0.85rem;">
+              <input type="text" id="input-sb-note-text" class="search-input" style="flex:1;min-width:160px;" placeholder="写张便利贴给弥酱（私聊时她会主动看到）...">
+              <select id="sel-sb-note-color" class="select-dropdown" style="width:88px;">
+                <option value="pink">🌸 粉</option>
+                <option value="cyan">💎 青</option>
+                <option value="amber">🌻 琥珀</option>
+                <option value="violet">🔮 紫</option>
+              </select>
+              <select id="sel-sb-note-vis" class="select-dropdown" style="width:105px;">
+                <option value="public">🌐 公开</option>
+                <option value="master_only">🔒 仅主人</option>
+              </select>
+              <button id="btn-sb-add-note" class="btn btn-sm btn-primary">贴上去</button>
+            </div>
+            <div id="sb-whiteboard-list" class="sb-notes-grid"></div>
+          </div>
+
+          <div class="glass-card">
+            <div class="card-header">
+              <div class="header-title">
+                <span class="header-icon">🖼️</span>
+                <h3>照片墙 / 灵感软木板 (Pinboard)</h3>
+              </div>
+              <div style="display:flex;align-items:center;gap:8px;">
+                <span id="sb-count-pins" class="card-tag">0 张</span>
+                <button id="btn-sb-toggle-pin-form" class="btn btn-sm btn-outline">+ 钉卡片</button>
+              </div>
+            </div>
+            <div id="sb-pin-form" class="sb-form-box">
+              <div class="sb-inline-row">
+                <input type="text" id="input-sb-pin-title" class="search-input" style="flex:1;" placeholder="卡片标题...">
+                <select id="sel-sb-pin-source" class="select-dropdown" style="width:105px;">
+                  <option value="master">👑 主人</option>
+                  <option value="bili">📺 B站</option>
+                  <option value="artwork">🎨 作品</option>
+                  <option value="meme">😂 梗图</option>
+                  <option value="chat">💬 聊天</option>
+                </select>
+                <select id="sel-sb-pin-vis" class="select-dropdown" style="width:105px;">
+                  <option value="public">🌐 公开</option>
+                  <option value="master_only">🔒 仅主人</option>
+                </select>
+              </div>
+              <input type="text" id="input-sb-pin-caption" class="search-input" placeholder="配文 / 感想 (选填)...">
+              <div class="sb-inline-row">
+                <input type="text" id="input-sb-pin-image" class="search-input" style="flex:1;" placeholder="图片 URL (https://..., 选填)">
+                <label style="display:flex;align-items:center;gap:5px;font-size:0.78rem;cursor:pointer;">
+                  <input type="checkbox" id="chk-sb-pin-top"> 📌 置顶
+                </label>
+                <button id="btn-sb-add-pin" class="btn btn-sm btn-primary">钉上墙</button>
+              </div>
+            </div>
+            <div id="sb-pinboard-list" class="sb-pins-grid"></div>
+          </div>
+        </div>
+
+        <!-- 下区：书桌手账本 + 摆件柜 -->
+        <div class="sb-two-col">
+          <div class="glass-card">
+            <div class="card-header">
+              <div class="header-title">
+                <span class="header-icon">📔</span>
+                <h3>书桌手账本 (Notebooks)</h3>
+              </div>
+              <div style="display:flex;align-items:center;gap:8px;">
+                <span id="sb-count-notebooks" class="card-tag">0 篇</span>
+                <button id="btn-sb-toggle-nb-form" class="btn btn-sm btn-outline">+ 写手账</button>
+              </div>
+            </div>
+            <div id="sb-nb-form" class="sb-form-box">
+              <div class="sb-inline-row">
+                <input type="text" id="input-sb-nb-title" class="search-input" style="flex:1;" placeholder="手账标题...">
+                <select id="sel-sb-nb-cat" class="select-dropdown" style="width:115px;">
+                  <option value="diary">📖 日记</option>
+                  <option value="bili_list">📺 B站清单</option>
+                  <option value="quotes">💬 语录</option>
+                  <option value="secret">🔒 悄悄话</option>
+                </select>
+                <select id="sel-sb-nb-vis" class="select-dropdown" style="width:105px;">
+                  <option value="public">🌐 公开</option>
+                  <option value="master_only">🔒 仅主人</option>
+                </select>
+              </div>
+              <textarea id="input-sb-nb-content" class="sb-textarea" placeholder="手账正文内容..."></textarea>
+              <div class="sb-inline-row" style="justify-content:flex-end;">
+                <button id="btn-sb-cancel-nb" class="btn btn-sm btn-outline">取消</button>
+                <button id="btn-sb-save-nb" class="btn btn-sm btn-primary">➕ 写入手账</button>
+              </div>
+            </div>
+            <div id="sb-notebooks-list" class="sb-list-stack"></div>
+          </div>
+
+          <div class="glass-card">
+            <div class="card-header">
+              <div class="header-title">
+                <span class="header-icon">🎁</span>
+                <h3>房间摆件柜 (Decor Shelf)</h3>
+              </div>
+              <div style="display:flex;align-items:center;gap:8px;">
+                <span id="sb-count-decor" class="card-tag">0 件</span>
+                <button id="btn-sb-toggle-decor-form" class="btn btn-sm btn-outline">+ 放摆件</button>
+              </div>
+            </div>
+            <div id="sb-decor-form" class="sb-form-box">
+              <div class="sb-inline-row">
+                <input type="text" id="input-sb-decor-emoji" class="search-input" style="width:64px;text-align:center;" value="🎁" placeholder="🎁">
+                <input type="text" id="input-sb-decor-name" class="search-input" style="flex:1;" placeholder="摆件名称（如 草莓小夜灯）...">
+                <select id="sel-sb-decor-place" class="select-dropdown" style="width:102px;">
+                  <option value="desk">🖥️ 书桌</option>
+                  <option value="window">🪟 窗台</option>
+                  <option value="shelf" selected>📚 书架</option>
+                  <option value="wall">🖼️ 墙面</option>
+                  <option value="floor">🧸 地板</option>
+                </select>
+                <select id="sel-sb-decor-vis" class="select-dropdown" style="width:105px;">
+                  <option value="public">🌐 公开</option>
+                  <option value="master_only">🔒 仅主人</option>
+                </select>
+              </div>
+              <div class="sb-inline-row">
+                <input type="text" id="input-sb-decor-from" class="search-input" style="width:120px;" value="主人" placeholder="署名">
+                <input type="text" id="input-sb-decor-note" class="search-input" style="flex:1;" placeholder="附言 (选填)...">
+                <button id="btn-sb-add-decor" class="btn btn-sm btn-primary">放进房间</button>
+              </div>
+            </div>
+            <div id="sb-decor-list" class="sb-decor-grid"></div>
+          </div>
+        </div>
+
+        <!-- 底部：串门访客本 + 小屋动态流 -->
+        <div class="sb-two-col" style="margin-bottom:0;">
+          <div class="glass-card">
+            <div class="card-header">
+              <div class="header-title">
+                <span class="header-icon">🚪</span>
+                <h3>串门访客本 (Visitor Log)</h3>
+              </div>
+              <span id="sb-count-visitors" class="card-tag">0 条</span>
+            </div>
+            <div id="sb-visitors-list" class="sb-list-stack"></div>
+          </div>
+
+          <div class="glass-card">
+            <div class="card-header">
+              <div class="header-title">
+                <span class="header-icon">📜</span>
+                <h3>小屋动态流 (Activity Log)</h3>
+              </div>
+              <span id="sb-count-activities" class="card-tag">0 条</span>
+            </div>
+            <div id="sb-activity-list" class="sb-list-stack"></div>
+          </div>
+        </div>
+        </div><!-- /#sb-subview-room -->
+
+        <!-- 子视图 2: 离线创意工坊 (A 侧 bwrap) -->
+        <div id="sb-subview-studio" class="sb-subview">
+          <div class="section-toolbar">
+            <div class="tier-summary-badges">
+              <span class="tier-pill tier-pill-bff">⚙️ 后端: <b id="sb-st-backend">--</b></span>
+              <span class="tier-pill tier-pill-acq">🔒 断网隔离: <b id="sb-st-net">--</b></span>
+              <span class="tier-pill tier-pill-friend">🎨 作品数: <b id="sb-st-art-count">0</b></span>
+              <span class="tier-pill">🚀 总运行: <b id="sb-st-total-runs">0</b></span>
+              <span class="tier-pill">👥 熟人创作: <b id="sb-st-guest-runs">0</b></span>
+              <span class="tier-pill">🛡️ 已拦越权: <b id="sb-st-blocked">0</b></span>
+            </div>
+            <div class="filter-controls" style="display:flex;gap:8px;flex-wrap:wrap;">
+              <button id="btn-st-toggle-public" class="btn btn-sm btn-outline">👀 公开作品快照</button>
+              <button id="btn-st-probe-runtime" class="btn btn-sm btn-primary">🔍 探测沙盒运行时</button>
+            </div>
+          </div>
+
+          <!-- 公开作品快照核验抽屉 -->
+          <div id="sb-st-public-drawer" class="glass-card sb-public-drawer">
+            <div class="card-header">
+              <div class="header-title">
+                <span class="header-icon">🌐</span>
+                <h3>公开作品快照预览 (/api/sandbox/studio/public · 已脱敏私密作品与脚本)</h3>
+              </div>
+              <span class="card-tag">Stage 4 公网展馆就绪</span>
+            </div>
+            <div id="sb-st-public-summary" class="sb-public-summary"></div>
+            <pre id="sb-st-public-json" class="sb-public-json">{}</pre>
+          </div>
+
+          <!-- 安全沙盒作品预览舞台 (PNG / iframe sandbox="allow-scripts") -->
+          <div id="sb-st-preview-stage" class="glass-card sb-preview-stage">
+            <div class="card-header">
+              <div class="header-title">
+                <span class="header-icon">🖥️</span>
+                <h3 id="sb-st-preview-title">作品预览</h3>
+              </div>
+              <div style="display:flex;align-items:center;gap:8px;">
+                <span id="sb-st-preview-badge" class="card-tag">sandbox="allow-scripts"</span>
+                <button id="btn-st-close-preview" class="btn btn-sm btn-outline">关闭预览</button>
+              </div>
+            </div>
+            <div id="sb-st-preview-body" class="sb-preview-body"></div>
+          </div>
+
+          <!-- 创作工作台 + 运行时诊断/参数设置 -->
+          <div class="sb-studio-grid">
+            <div class="glass-card">
+              <div class="card-header">
+                <div class="header-title">
+                  <span class="header-icon">🛠️</span>
+                  <h3>弥酱离线创作台 (零网络 · 受限内存/超时)</h3>
+                </div>
+                <span class="card-tag">PNG / Python / HTML 小玩具</span>
+              </div>
+
+              <div class="sb-mode-tabs" id="sb-st-mode-tabs">
+                <button type="button" class="sb-chip-btn active" data-st-mode="card">🎨 视觉卡片 / 图表 / 梗图</button>
+                <button type="button" class="sb-chip-btn" data-st-mode="python">🐍 离线 Python 脚本</button>
+                <button type="button" class="sb-chip-btn" data-st-mode="webtoy">✨ 自包含 HTML 小玩具</button>
+              </div>
+
+              <!-- 模式 A: 结构化视觉卡片 -->
+              <div id="sb-st-mode-card" class="sb-mode-panel active">
+                <div class="sb-inline-row">
+                  <input type="text" id="input-st-card-title" class="search-input" style="flex:1.4;min-width:150px;" placeholder="卡片标题（如 今日份星见弥速报）...">
+                  <select id="sel-st-card-tpl" class="select-dropdown" style="width:120px;">
+                    <option value="card">🖼️ 语录海报</option>
+                    <option value="comparison">⚖️ 对比卡片</option>
+                    <option value="chart">📊 数据图表</option>
+                    <option value="meme">😂 表情梗图</option>
+                  </select>
+                  <select id="sel-st-card-theme" class="select-dropdown" style="width:120px;">
+                    <option value="neon_dark">🌌 暗夜霓虹</option>
+                    <option value="pastel_pink">🌸 柔粉甜梦</option>
+                    <option value="cyber_cyan">💎 赛博青蓝</option>
+                    <option value="warm_cream">☕ 暖色奶油</option>
+                  </select>
+                  <select id="sel-st-card-vis" class="select-dropdown" style="width:105px;">
+                    <option value="public">🌐 公开</option>
+                    <option value="master_only">🔒 仅主人</option>
+                  </select>
+                </div>
+                <input type="text" id="input-st-card-caption" class="search-input" placeholder="副标题 / 底部落款 (选填)...">
+                <textarea id="input-st-card-text" class="sb-textarea" placeholder="正文内容；若选对比卡片或图表，可按每行「标签: 数值或说明」格式填写（例如 剧情: 95）..."></textarea>
+                <div class="sb-inline-row" style="justify-content:flex-end;">
+                  <button id="btn-st-create-card" class="btn btn-sm btn-primary">🎨 在离线沙盒渲染 PNG</button>
+                </div>
+              </div>
+
+              <!-- 模式 B: 离线 Python 工坊 -->
+              <div id="sb-st-mode-python" class="sb-mode-panel">
+                <div class="sb-inline-row">
+                  <input type="text" id="input-st-py-title" class="search-input" style="flex:1;" placeholder="本次运行标题（选填）...">
+                  <select id="sel-st-py-vis" class="select-dropdown" style="width:105px;">
+                    <option value="public">🌐 公开</option>
+                    <option value="master_only">🔒 仅主人</option>
+                  </select>
+                  <label style="display:flex;align-items:center;gap:5px;font-size:0.78rem;cursor:pointer;">
+                    <input type="checkbox" id="chk-st-py-save"> 保存脚本源码
+                  </label>
+                </div>
+                <textarea id="input-st-py-code" class="sb-code-input" placeholder="# 输出到当前工作目录的 .png 或 .html 会自动收入作品柜&#10;print('Hello from Mi offline studio!')"></textarea>
+                <div class="sb-inline-row" style="justify-content:flex-end;">
+                  <button id="btn-st-run-py" class="btn btn-sm btn-primary">▶️ 离线沙盒运行</button>
+                </div>
+                <pre id="sb-st-py-console" class="sb-console-out"></pre>
+              </div>
+
+              <!-- 模式 C: HTML 小玩具 -->
+              <div id="sb-st-mode-webtoy" class="sb-mode-panel">
+                <div class="sb-inline-row">
+                  <input type="text" id="input-st-toy-title" class="search-input" style="flex:1;" placeholder="小玩具名称（如 赛博木鱼 / 像素小猫时钟）...">
+                  <select id="sel-st-toy-vis" class="select-dropdown" style="width:105px;">
+                    <option value="public">🌐 公开</option>
+                    <option value="master_only">🔒 仅主人</option>
+                  </select>
+                </div>
+                <input type="text" id="input-st-toy-caption" class="search-input" placeholder="玩法简介 (选填)...">
+                <textarea id="input-st-toy-html" class="sb-code-input" placeholder="<!DOCTYPE html>&#10;<html><body style='background:#0f172a;color:#f8fafc;font-family:sans-serif;text-align:center;padding:2rem;'><h2>✨ 弥酱的小玩具</h2></body></html>"></textarea>
+                <div class="sb-inline-row" style="justify-content:flex-end;">
+                  <button id="btn-st-create-toy" class="btn btn-sm btn-primary">✨ 校验并收录小玩具</button>
+                </div>
+              </div>
+            </div>
+
+            <!-- 右侧：运行时环境探针与工坊配额设置 -->
+            <div class="glass-card">
+              <div class="card-header">
+                <div class="header-title">
+                  <span class="header-icon">🛡️</span>
+                  <h3>沙盒隔离探针 & 资源限额</h3>
+                </div>
+                <span class="card-tag">无 Docker 轻沙盒</span>
+              </div>
+              <div id="sb-st-runtime-box" class="sb-runtime-list"></div>
+              <div id="sb-st-runtime-warns"></div>
+
+              <div class="sb-settings-divider">
+                <div style="display:flex;flex-direction:column;gap:0.55rem;">
+                  <label style="display:flex;align-items:center;gap:8px;cursor:pointer;font-size:0.84rem;">
+                    <input type="checkbox" id="chk-st-enabled" checked>
+                    <span>启用离线创意工坊 (Studio)</span>
+                  </label>
+                  <div class="sb-inline-row">
+                    <label style="font-size:0.78rem;color:var(--text-secondary);">模式
+                      <select id="sel-st-runtime" class="select-dropdown" style="width:128px;margin-left:4px;">
+                        <option value="auto">auto (优先 bwrap)</option>
+                        <option value="bwrap">bwrap (Linux)</option>
+                        <option value="subprocess_restricted">受限子进程</option>
+                      </select>
+                    </label>
+                    <label style="font-size:0.78rem;color:var(--text-secondary);">超时(s)
+                      <input type="number" id="input-st-timeout" class="search-input" style="width:62px;margin-left:4px;" min="5" max="30" value="20">
+                    </label>
+                    <label style="font-size:0.78rem;color:var(--text-secondary);">内存(MB)
+                      <input type="number" id="input-st-mem" class="search-input" style="width:68px;margin-left:4px;" min="64" max="512" value="256">
+                    </label>
+                  </div>
+                  <div class="sb-inline-row">
+                    <label style="font-size:0.78rem;color:var(--text-secondary);">熟人日限
+                      <input type="number" id="input-st-guest-limit" class="search-input" style="width:58px;margin-left:4px;" min="0" max="20" value="3">
+                    </label>
+                    <label style="font-size:0.78rem;color:var(--text-secondary);">冷却(s)
+                      <input type="number" id="input-st-guest-cd" class="search-input" style="width:72px;margin-left:4px;" min="0" max="3600" value="300">
+                    </label>
+                    <button id="btn-st-save-settings" class="btn btn-sm btn-outline">保存工坊设置</button>
+                  </div>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <!-- 作品陈列柜 -->
+          <div class="glass-card">
+            <div class="card-header">
+              <div class="header-title">
+                <span class="header-icon">🖼️</span>
+                <h3>创意工坊作品柜 (Artworks / Web Toys / Scripts)</h3>
+              </div>
+              <div class="sb-chip-group" id="sb-st-filter-bar">
+                <button type="button" class="sb-chip-btn active" data-st-filter="all">全部</button>
+                <button type="button" class="sb-chip-btn" data-st-filter="artwork">🎨 图片</button>
+                <button type="button" class="sb-chip-btn" data-st-filter="web_toy">✨ 小玩具</button>
+                <button type="button" class="sb-chip-btn" data-st-filter="script">📜 脚本</button>
+              </div>
+            </div>
+            <div id="sb-st-artifacts-grid" class="sb-artifacts-grid"></div>
+          </div>
+        </div><!-- /#sb-subview-studio -->
+
+        <!-- 子视图 3: 阿里云公网只读房间展馆 (V6.0) -->
+        <div id="sb-subview-showcase" class="sb-subview">
+          <div class="section-toolbar">
+            <div class="tier-summary-badges">
+              <span class="tier-pill tier-pill-bff">🌐 展馆状态: <b id="sb-sc-status">--</b></span>
+              <span class="tier-pill tier-pill-acq">📦 本地快照: <b id="sb-sc-bundle">--</b></span>
+              <span class="tier-pill tier-pill-friend">🚀 累计推送: <b id="sb-sc-push-count">0</b></span>
+              <span class="tier-pill tier-pill-acq">📥 公网互动: <b id="sb-sc-inbox-count">0</b></span>
+              <span class="tier-pill">🕒 上次导出: <b id="sb-sc-last-export">--</b></span>
+              <span class="tier-pill">📡 上次推送: <b id="sb-sc-last-push">--</b></span>
+            </div>
+            <div class="filter-controls" style="display:flex;gap:8px;flex-wrap:wrap;">
+              <a id="btn-sc-open-local" href="/showcase/" target="_blank" rel="noopener" class="btn btn-sm btn-outline" style="text-decoration:none;">👀 新标签预览本地展馆</a>
+              <button id="btn-sc-pull-inbox" class="btn btn-sm btn-outline">📥 拉取公网互动</button>
+              <button id="btn-sc-export-now" class="btn btn-sm btn-outline">📦 打包静态快照</button>
+              <button id="btn-sc-dry-run" class="btn btn-sm btn-outline">🧪 干跑推送校验</button>
+              <button id="btn-sc-push-now" class="btn btn-sm btn-primary">🚀 双向同步至阿里云</button>
+            </div>
+          </div>
+
+          <div class="sb-two-col">
+            <!-- 左：阿里云静态推送配置 -->
+            <div class="glass-card">
+              <div class="card-header">
+                <div class="header-title">
+                  <span class="header-icon">☁️</span>
+                  <h3>阿里云公网展馆推送参数 (零回源双向同步)</h3>
+                </div>
+                <span class="card-tag">8088 永不暴露公网</span>
+              </div>
+              <div style="display:flex;flex-direction:column;gap:0.65rem;">
+                <div class="sb-inline-row">
+                  <label style="display:flex;align-items:center;gap:6px;cursor:pointer;font-size:0.84rem;">
+                    <input type="checkbox" id="chk-sc-enabled" checked> <span>启用展馆导出与本地预览</span>
+                  </label>
+                  <label style="display:flex;align-items:center;gap:6px;cursor:pointer;font-size:0.84rem;color:#c084fc;">
+                    <input type="checkbox" id="chk-sc-autopush"> <span>开启后台定时自动同步</span>
+                  </label>
+                  <label style="display:flex;align-items:center;gap:6px;cursor:pointer;font-size:0.84rem;color:#38bdf8;">
+                    <input type="checkbox" id="chk-sc-sync-inbox" checked> <span>推送前拉取公网访客互动</span>
+                  </label>
+                </div>
+                <div class="sb-inline-row">
+                  <label style="font-size:0.78rem;color:var(--text-secondary);flex:1;min-width:160px;">远端主机 (Tailscale/IP)
+                    <input type="text" id="input-sc-host" class="search-input" style="width:100%;margin-top:4px;" value="YOUR_ONEBOT_SERVER_IP">
+                  </label>
+                  <label style="font-size:0.78rem;color:var(--text-secondary);width:110px;">SSH 用户
+                    <input type="text" id="input-sc-user" class="search-input" style="width:100%;margin-top:4px;" value="root">
+                  </label>
+                  <label style="font-size:0.78rem;color:var(--text-secondary);width:84px;">SSH 端口
+                    <input type="number" id="input-sc-port" class="search-input" style="width:100%;margin-top:4px;" min="1" max="65535" value="22">
+                  </label>
+                </div>
+                <div class="sb-inline-row">
+                  <label style="font-size:0.78rem;color:var(--text-secondary);flex:1.2;min-width:170px;">远端站点目录
+                    <input type="text" id="input-sc-dir" class="search-input" style="width:100%;margin-top:4px;" value="/var/www/mi-room">
+                  </label>
+                  <label style="font-size:0.78rem;color:var(--text-secondary);width:120px;">传输方式
+                    <select id="sel-sc-transport" class="select-dropdown" style="width:100%;margin-top:4px;">
+                      <option value="auto">auto (优先 rsync)</option>
+                      <option value="rsync">rsync</option>
+                      <option value="scp_tar">ssh tar 管道</option>
+                    </select>
+                  </label>
+                  <label style="font-size:0.78rem;color:var(--text-secondary);width:94px;">同步间隔(分)
+                    <input type="number" id="input-sc-interval" class="search-input" style="width:100%;margin-top:4px;" min="5" max="1440" value="15">
+                  </label>
+                </div>
+                <label style="font-size:0.78rem;color:var(--text-secondary);">公网访问 URL（填写后弥酱被问到小屋时可主动分享给群友）
+                  <input type="text" id="input-sc-url" class="search-input" style="width:100%;margin-top:4px;" placeholder="https://room.example.org/mi/">
+                </label>
+                <label style="font-size:0.78rem;color:var(--text-secondary);">备选群暗号（可选，留空则仅启用 QQ 单向哈希熟人校验；仅同步哈希，永不落盘明文）
+                  <input type="text" id="input-sc-passphrase" class="search-input" style="width:100%;margin-top:4px;" maxlength="64" placeholder="留空表示关闭暗号；填写后推送即生效">
+                </label>
+                <label style="font-size:0.78rem;color:var(--text-secondary);">SSH 私钥路径（可选，留空走默认免密密钥）
+                  <input type="text" id="input-sc-key" class="search-input" style="width:100%;margin-top:4px;" placeholder="例如 /home/your_user/.ssh/id_ed25519_showcase">
+                </label>
+                <div class="sb-inline-row" style="justify-content:space-between;flex-wrap:wrap;gap:8px;padding:8px 10px;border-radius:10px;background:rgba(168,85,247,0.08);border:1px solid rgba(168,85,247,0.25);">
+                  <div style="font-size:0.8rem;">
+                    <span>🔑 主人专属门卡密钥（网页注册绑定用）：</span>
+                    <code id="sb-sc-master-key" style="font-weight:700;color:#f472b6;">点击右侧生成/查看</code>
+                  </div>
+                  <div style="display:flex;gap:6px;">
+                    <button type="button" id="btn-sc-get-master-key" class="btn btn-sm btn-outline">🔑 查看主人门卡</button>
+                    <button type="button" id="btn-sc-rotate-keys" class="btn btn-sm btn-outline" style="color:#fb7185;border-color:rgba(251,113,133,0.4);">🔄 重置全站门卡锁</button>
+                  </div>
+                </div>
+                <div class="sb-inline-row" style="justify-content:flex-end;">
+                  <button id="btn-sc-save-settings" class="btn btn-sm btn-primary">💾 保存展馆推送配置</button>
+                </div>
+              </div>
+            </div>
+
+            <!-- 右：快照清单、隐私审计与公网互动记录 -->
+            <div class="glass-card">
+              <div class="card-header">
+                <div class="header-title">
+                  <span class="header-icon">🛡️</span>
+                  <h3>静态快照清单 & 零泄露审计状态</h3>
+                </div>
+                <span class="card-tag">SHA-256 变更去重</span>
+              </div>
+              <div id="sb-sc-manifest-box" class="sb-runtime-list"></div>
+              <div id="sb-sc-counts-bar" class="sb-public-summary"></div>
+              <div id="sb-sc-warns"></div>
+              <div style="margin-top:0.75rem;">
+                <div class="sb-log-meta" style="margin-bottom:0.35rem;">近期拉回的公网访客互动（可在「电子小屋」白板管理删改）：</div>
+                <div id="sb-sc-recent-inbox" class="sb-runtime-list" style="max-height:140px;overflow-y:auto;"></div>
+              </div>
+              <div style="margin-top:0.75rem;">
+                <div class="sb-log-meta" style="margin-bottom:0.35rem;">推送命令预检（<code>BatchMode=yes</code> · <code>shell=False</code> · <code>--exclude=_private/</code>）：</div>
+                <pre id="sb-sc-cmd-preview" class="sb-console-out show" style="max-height:110px;"></pre>
+              </div>
+            </div>
+          </div>
+        </div><!-- /#sb-subview-showcase -->
+      </section>
+
+      <!-- ================= 选项卡 8.5: 星见弥桌宠与双轨屏幕分析/CUA 控制台 ================= -->
+      <section id="tab-deskpet" class="tab-panel">
+        <div class="section-toolbar">
+          <div class="tier-summary-badges">
+            <span class="tier-pill tier-pill-acq">🐾 桌宠守护端: <b id="deskpet-online-badge">检测中...</b></span>
+            <span class="tier-pill tier-pill-bff">✨ 窗口状态: <b id="deskpet-window-badge">--</b></span>
+            <span class="tier-pill tier-pill-friend" id="deskpet-game-badge">💻 日常桌面陪伴中</span>
+          </div>
+          <div class="filter-controls" style="display:flex;gap:14px;align-items:center;">
+            <label style="display:flex;align-items:center;gap:6px;cursor:pointer;font-weight:600;color:#c084fc;">
+              <input type="checkbox" id="chk-deskpet-proactive-peek" checked> <span>👀 开启主动看屏吐槽总开关</span>
+            </label>
+            <label style="display:flex;align-items:center;gap:6px;cursor:pointer;">
+              <input type="checkbox" id="chk-deskpet-allow-ingame" checked> <span>🎮 允许游戏局内实时吐槽</span>
+            </label>
+          </div>
+        </div>
+
+        <div class="wl-layout-grid">
+          <!-- 左侧：伴随式屏幕感知 + 立即看屏测试 + 桌宠发言/动作调试 -->
+          <div class="glass-card wl-panel-card">
+            <div class="card-header">
+              <div class="header-title">
+                <span class="header-icon">👀</span>
+                <h3>双轨屏幕感知与主动吐槽控制 (反作弊安全 GDI BitBlt)</h3>
+              </div>
+              <span class="card-tag">0 钩子 · 0 注入</span>
+            </div>
+            <p class="wl-panel-desc">当前电脑前台窗口：<code id="deskpet-fg-badge" style="color:#38bdf8;">暂无数据</code></p>
+
+            <div class="search-box-row wl-input-row" style="flex-wrap:wrap;gap:10px;align-items:center;">
+              <label style="font-size:13px;">日常看屏间隔(秒)：<input type="number" id="input-deskpet-normal-sec" class="search-input" style="width:85px;" min="30" max="7200" value="900"></label>
+              <label style="font-size:13px;">游戏局内间隔(秒)：<input type="number" id="input-deskpet-game-sec" class="search-input" style="width:85px;" min="30" max="3600" value="240"></label>
+              <label style="font-size:13px;">缩放比例：<input type="number" step="0.1" id="input-deskpet-scale" class="search-input" style="width:75px;" min="0.5" max="2.2" value="1.0"></label>
+              <button id="btn-deskpet-save-intervals" class="btn btn-sm btn-outline">💾 保存参数</button>
+            </div>
+
+            <div style="margin:14px 0;">
+              <button id="btn-deskpet-peek-now" class="btn btn-primary" style="width:100%;padding:10px;">
+                📸 立即让弥酱看一眼当前屏幕并冒气泡+语音吐槽！
+              </button>
+            </div>
+
+            <div class="card-header" style="margin-top:16px;">
+              <div class="header-title">
+                <span class="header-icon">🎙️</span>
+                <h3>桌宠气泡 + 9D 语音 & 物理动作快捷测试</h3>
+              </div>
+            </div>
+            <div class="search-box-row wl-input-row" style="gap:8px;margin-top:8px;">
+              <input type="text" id="input-deskpet-say-script" class="search-input" style="flex:1;" value="【开心, 小跳】主人！<眨眼>弥酱已经来到你的电脑桌面上陪你啦喵～" placeholder="支持【动作, 表情】与 <表情> 标记...">
+              <select id="sel-deskpet-say-emotion" class="select-dropdown" style="width:130px;">
+                <option value="auto">自动 (7D心情)</option>
+                <option value="sweet">撒娇甜美</option>
+                <option value="tsundere">傲娇得意</option>
+                <option value="tsundere+shy">傲娇+害羞</option>
+                <option value="gentle">乖巧温柔</option>
+                <option value="tease">坏笑调侃</option>
+                <option value="shy">害羞慌乱</option>
+                <option value="angry">生气嗔怪</option>
+                <option value="whisper">深夜耳语</option>
+              </select>
+              <button id="btn-deskpet-say-test" class="btn btn-primary">发送台词</button>
+            </div>
+
+            <div style="display:flex;flex-wrap:wrap;gap:8px;margin-top:10px;">
+              <button class="btn btn-sm btn-outline btn-deskpet-quick-act" data-act="happy, jump">✨ 开心蹦跳</button>
+              <button class="btn btn-sm btn-outline btn-deskpet-quick-act" data-act="love, spin">💖 喜欢转圈</button>
+              <button class="btn btn-sm btn-outline btn-deskpet-quick-act" data-act="shy, wave">😳 害羞挥手</button>
+              <button class="btn btn-sm btn-outline btn-deskpet-quick-act" data-act="smug, dance">🎵 得意跳舞</button>
+              <button class="btn btn-sm btn-outline btn-deskpet-quick-act" data-act="angry, shiver">💢 生气发抖</button>
+              <button class="btn btn-sm btn-outline btn-deskpet-quick-act" data-act="dizzy">💫 眼冒金星</button>
+              <button class="btn btn-sm btn-outline btn-deskpet-quick-act" data-act="sit">🪑 乖巧坐下</button>
+              <button class="btn btn-sm btn-outline btn-deskpet-quick-act" data-act="sleep">💤 趴下打盹</button>
+              <button class="btn btn-sm btn-outline btn-deskpet-quick-act" data-act="stand">🧍 起身站好</button>
+            </div>
+
+            <div id="deskpet-action-feedback" style="margin-top:12px;font-size:13px;color:#a78bfa;"></div>
+          </div>
+
+          <!-- 右侧：CUA 电脑操作安全权限 + 全屏游戏穿透设置 -->
+          <div class="glass-card wl-panel-card">
+            <div class="card-header">
+              <div class="header-title">
+                <span class="header-icon">🖱️</span>
+                <h3>CUA 电脑操作与人机共处安全策略</h3>
+              </div>
+              <span class="card-tag">2秒静止让位锁</span>
+            </div>
+            <p class="wl-panel-desc">完全复刻 Coopanion 安全机制：操作键鼠前先确认你已停手 2 秒，打字途中你一碰鼠标或键盘立即停手让位。</p>
+
+            <div style="display:flex;flex-direction:column;gap:12px;margin:14px 0;">
+              <label style="display:flex;align-items:center;gap:8px;cursor:pointer;">
+                <input type="checkbox" id="chk-deskpet-cua-enabled" checked>
+                <span>启用屏幕视觉分析与 CUA 工具集 (<code>pet_cua_screenshot / zoom / windows</code>)</span>
+              </label>
+              <label style="display:flex;align-items:center;gap:8px;cursor:pointer;">
+                <input type="checkbox" id="chk-deskpet-cua-control" checked>
+                <span>允许弥酱操作鼠标与键盘 (<code>click / move / drag / scroll / type / key / focus</code>)</span>
+              </label>
+              <label style="display:flex;align-items:center;gap:8px;cursor:pointer;">
+                <input type="checkbox" id="chk-deskpet-pass-fullscreen" checked>
+                <span>🛡️ 全屏游戏防误触穿透锁（全屏打游戏时保留桌宠画面与吐槽气泡，但点击 100% 穿透给游戏）</span>
+              </label>
+            </div>
+
+            <div class="search-box-row wl-input-row" style="gap:12px;align-items:center;margin-top:14px;">
+              <label style="font-size:13.5px;">键鼠操作询问策略：</label>
+              <select id="sel-deskpet-cua-perm" class="select-dropdown" style="flex:1;">
+                <option value="ask-once">默认：看屏免问，动键鼠前问一次（同意后 30 分钟免问）</option>
+                <option value="ask-before-acting">严格：看屏免问，每轮第一次动键鼠前在桌宠气泡询问</option>
+                <option value="ask-each-turn">最严：每轮看屏幕或动键鼠前都先询问</option>
+                <option value="never-ask">完全信任：看屏幕与动键鼠均直接执行不弹窗（终端除外）</option>
+              </select>
+            </div>
+
+            <div class="search-box-row wl-input-row" style="gap:12px;align-items:center;margin-top:12px;">
+              <label style="font-size:13.5px;">桌宠自主走动频率：</label>
+              <select id="sel-deskpet-roam" class="select-dropdown" style="flex:1;">
+                <option value="calm">多待着（偶尔在屏幕底边溜达两步）</option>
+                <option value="free">常走动（活泼地左右走动、张望、蹦跳）</option>
+                <option value="off">不乱动（安静站在你放她的位置）</option>
+              </select>
+            </div>
+
+            <div class="search-box-row wl-input-row" style="gap:10px;align-items:center;margin-top:12px;flex-wrap:wrap;">
+              <label style="font-size:13.5px;">🎙️ 说话快捷键：</label>
+              <select id="sel-deskpet-talk-hotkey" class="select-dropdown" style="width:155px;">
+                <option value="LeftAlt*2">双击 左 Alt (LeftAlt*2)</option>
+                <option value="RightAlt">单按 右 Alt (RightAlt)</option>
+                <option value="RightCtrl">单按 右 Ctrl (RightCtrl)</option>
+                <option value="F8">F8 键</option>
+                <option value="F9">F9 键</option>
+                <option value="Mouse4">鼠标侧键 4 (Mouse4)</option>
+                <option value="Mouse5">鼠标侧键 5 (Mouse5)</option>
+                <option value="Ctrl+Space">Ctrl + 空格</option>
+              </select>
+              <label style="font-size:13.5px;">触发方式：</label>
+              <select id="sel-deskpet-talk-mode" class="select-dropdown" style="flex:1;min-width:170px;">
+                <option value="auto">智能兼容（双击切换再按结束 / 长按松手即发）</option>
+                <option value="toggle">按键切换（触发开始录音，再按一下结束发送）</option>
+                <option value="hold">按住说话（按住不放说话，松手即发）</option>
+              </select>
+            </div>
+
+            <div class="search-box-row wl-input-row" style="gap:10px;align-items:center;margin-top:10px;">
+              <label style="font-size:13.5px;">⌨️ 呼出打字框快捷键：</label>
+              <select id="sel-deskpet-type-hotkey" class="select-dropdown" style="flex:1;">
+                <option value="LeftCtrl*2">双击 左 Ctrl (LeftCtrl*2)</option>
+                <option value="RightCtrl*2">双击 右 Ctrl (RightCtrl*2)</option>
+                <option value="Alt+Space">Alt + 空格</option>
+                <option value="F10">F10 键</option>
+              </select>
+            </div>
+
+            <div style="margin-top:16px;background:rgba(0,0,0,0.25);padding:12px;border-radius:10px;font-size:12.5px;line-height:1.65;">
+              <div>💡 <b>三端快捷开关说明：</b></div>
+              <div>1. <b>桌宠侧</b>：鼠标移到弥酱身上或右键点击，点「👀 眼睛图标」即可一键开关主动看屏吐槽；</div>
+              <div>2. <b>快捷键</b>：<code>双击左 Ctrl</code> 呼出打字框；<code>单击再按住左 Alt</code> 直接跟弥酱语音说话（说话即打断）；</div>
+              <div>3. <b>口令控制</b>：在 QQ 私聊或桌宠打字框发送 <code>开启主动吐槽</code> / <code>关闭主动吐槽</code> / <code>开启局内吐槽</code> / <code>关闭局内吐槽</code> / <code>桌宠状态</code> 秒级生效。</div>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- ================= 选项卡 9: 实时审计日志流 ================= -->
+      <section id="tab-logs" class="tab-panel">
+        <div class="logs-toolbar">
+          <div class="log-type-buttons" id="log-type-buttons">
+            <button class="btn btn-outline active" data-type="all">📑 全部流 (All)</button>
+            <button class="btn btn-outline" data-type="thought">💭 深度思考流 (Thought)</button>
+            <button class="btn btn-outline" data-type="chat">💬 聊天交互流 (Chat)</button>
+            <button class="btn btn-outline" data-type="tool">⚙️ 工具动作流 (Tool)</button>
+            <button class="btn btn-outline" data-type="bili" id="btn-log-type-bili">🏄 B站生态 (Bili)</button>
+            <button class="btn btn-outline" data-type="error">🚨 异常与风控 (Error)</button>
+          </div>
+          <div class="log-actions">
+            <label class="auto-scroll-toggle">
+              <input type="checkbox" id="chk-auto-scroll" checked> 自动滚屏到底部
+            </label>
+            <button id="btn-refresh-logs" class="btn btn-sm btn-outline">立即拉取</button>
+          </div>
+        </div>
+
+        <div class="terminal-card">
+          <div class="terminal-header">
+            <span class="terminal-dots">
+              <span class="dot dot-red"></span>
+              <span class="dot dot-yellow"></span>
+              <span class="dot dot-green"></span>
+            </span>
+            <span id="log-file-title" class="terminal-title">logs/all.log</span>
+            <span id="log-lines-count" class="terminal-badge">0 行</span>
+          </div>
+          <pre id="log-terminal-output" class="terminal-body">正在拉取日志...</pre>
+        </div>
+      </section>
+
+    </main>
+
+    <!-- 底部状态脚标 -->
+    <footer class="bottom-footer">
+      <span id="footer-brand-title">星见弥 (Hoshimi Neko) 认知与情绪可视化仪表盘 · 异地双机高算力协同架构</span>
+      <span class="tailscale-tip">🔒 Tailscale 专网节点: <code>YOUR_EDGE_NODE_IP:8088</code> · 支持 WebSocket 全双工流</span>
+    </footer>
+
+  </div>
+
+  <!-- 解耦的前端业务模块脚本 (按依赖顺序加载) -->
+  <script src="/static/js/starfield.js?v=6.0"></script>
+  <script src="/static/js/sfx.js?v=6.0"></script>
+  <script src="/static/js/api_client.js?v=6.0"></script>
+  <script src="/static/js/mood_view.js?v=6.0"></script>
+  <script src="/static/js/graph_view.js?v=6.0"></script>
+  <script src="/static/js/affection_view.js?v=6.0"></script>
+  <script src="/static/js/memory_view.js?v=6.0"></script>
+  <script src="/static/js/whitelist_view.js?v=6.0"></script>
+  <script src="/static/js/qzone_care_view.js?v=6.0"></script>
+  <script src="/static/js/libido_view.js?v=6.0"></script>
+  <script src="/static/js/plasticity_view.js?v=6.0"></script>
+  <script src="/static/js/sandbox_view.js?v=6.0"></script>
+  <script src="/static/js/deskpet_view.js?v=6.0"></script>
+  <script src="/static/js/logs_view.js?v=6.0"></script>
+  <script src="/static/js/app.js?v=6.0"></script>
+</body>
+</html>

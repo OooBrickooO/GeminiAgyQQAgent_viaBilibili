@@ -1,0 +1,19 @@
+[Unit]
+Description=QQ Agent Daemon (%i)
+After=network-online.target mihomo.service
+Wants=network-online.target mihomo.service
+
+[Service]
+Type=simple
+User=your_user
+WorkingDirectory=/home/your_user/qqAgent
+Environment=PYTHONUNBUFFERED=1
+Environment=QQ_AGENT_ID=%i
+ExecStart=/home/your_user/qqAgent/venv/bin/python /home/your_user/qqAgent/bot_daemon.py --agent %i
+Restart=always
+RestartSec=5
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target

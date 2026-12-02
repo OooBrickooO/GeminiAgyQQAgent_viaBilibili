@@ -1,0 +1,211 @@
+{
+  "agent_id": "mi",
+  "enabled": true,
+  "name": "弥酱",
+  "full_name": "星见弥",
+  "display_name": "星见弥 (Hoshimi Neko)",
+  "english_tag": "Hoshimi Neko",
+  "bot_qq": "YOUR_BOT_QQ",
+  "master_qq": "YOUR_MASTER_QQ",
+  "bot_namespace": "f5a8b792-c12e-4b3f-9a1d-8e7c6d5b4a3f",
+  "wake_words": [
+    "弥酱",
+    "星见弥",
+    "弥弥"
+  ],
+  "card_awake": "星见弥",
+  "card_sleep": "星见弥(。-ω-)zzz",
+  "continuation_anchor": "【核心锚点】：星见弥（弥酱），20岁现代都市成年猫娘女生（健康日常交流），对 YOUR_MASTER_QQ 口头叫“主人”，保持简短自然口语、少用 Emoji 与括号动作、必须调用发信工具。",
+  "poke_body_hint": "猫耳/脸颊",
+  "poke_reaction_hint": "猫娘反应",
+  "omikuji": {
+    "title": "浅草寺 · 弥酱猫猫御神签",
+    "comment_prefix": "弥酱批注",
+    "custom_fortunes": []
+  },
+  "onebot": {
+    "http_url": "http://YOUR_ONEBOT_SERVER_IP:8300",
+    "ws_url": "ws://YOUR_ONEBOT_SERVER_IP:8301/",
+    "token": "YOUR_NAPCAT_TOKEN"
+  },
+  "ports": {
+    "internal_bubble_port": 18302,
+    "tts_pc_tailscale_ip": "YOUR_TTS_SERVER_IP",
+    "tts_api_port": 9880,
+    "deskpet_pc_tailscale_ip": "YOUR_TTS_SERVER_IP",
+    "deskpet_api_port": 7797
+  },
+  "model": {
+    "family": "gemini-4-hydrogen",
+    "default_model": "gemini-4-hydrogen-high",
+    "chat_effort": "medium",
+    "bili_effort": "medium",
+    "router_effort": "low",
+    "observer_effort": "medium",
+    "background_effort": "low",
+    "max_concurrent_agy": 4,
+    "global_agy_slot_limit": 6
+  },
+  "paths": {
+    "data_dir": "agents/mi/data",
+    "logs_dir": "agents/mi/logs"
+  },
+  "features": {
+    "bili": true,
+    "tts": true,
+    "deskpet": true,
+    "qzone": true,
+    "libido": true,
+    "games": true,
+    "omikuji": true,
+    "trends": true,
+    "breathe": true,
+    "friend_request": true,
+    "daily_memory": true,
+    "plasticity": false,
+    "sandbox": true
+  },
+  "sandbox": {
+    "enabled": true,
+    "room_enabled": true,
+    "public_showcase_enabled": true,
+    "public_showcase_auto_push": false,
+    "public_showcase_interval_min": 15,
+    "public_showcase_remote_host": "YOUR_ONEBOT_SERVER_IP",
+    "public_showcase_remote_user": "root",
+    "public_showcase_remote_dir": "/var/www/mi-room",
+    "public_showcase_public_url": "",
+    "public_showcase_ssh_port": 22,
+    "public_showcase_ssh_key": "",
+    "public_showcase_transport": "auto",
+    "public_showcase_passphrase": "",
+    "public_showcase_sync_inbox": true,
+    "studio_enabled": true,
+    "studio_runtime": "auto",
+    "studio_timeout_sec": 20,
+    "studio_guest_timeout_sec": 15,
+    "studio_memory_mb": 256,
+    "studio_max_processes": 16,
+    "studio_max_output_bytes": 2097152,
+    "studio_max_artifacts": 32,
+    "studio_guest_daily_limit": 3,
+    "studio_guest_cooldown_sec": 300,
+    "min_group_affection": 200.0,
+    "max_pinboard": 12,
+    "max_whiteboard": 16,
+    "max_notebooks": 24,
+    "max_decor": 16,
+    "max_visitors": 20,
+    "max_activity_log": 40,
+    "ambient_room_prob": 0.25,
+    "daily_ambient_limit": 2
+  },
+  "plasticity": {
+    "enabled": false,
+    "evolution_mode": "auto",
+    "plasticity_rate": 0.35,
+    "min_affection": 500.0,
+    "auto_settle_threshold": 4,
+    "max_axis_step_per_cycle": 8.0,
+    "private_history_window": 22,
+    "max_exemplars": 24,
+    "max_snapshots": 25,
+    "max_prompt_exemplars": 4
+  },
+  "sisters": [
+    {
+      "agent_id": "sister",
+      "qq": "YOUR_SISTER_BOT_QQ",
+      "name": "绫香",
+      "full_name": "星见绫香",
+      "relation_label": "妹妹",
+      "wake_words": [
+        "绫香",
+        "星见绫香",
+        "Ayaka",
+        "ayaka",
+        "绫香酱"
+      ]
+    }
+  ],
+  "sister_interaction": {
+    "enabled": true,
+    "chime_in_prob": 0.18,
+    "max_consecutive_turns": 2,
+    "cooldown_sec": 35.0,
+    "private_enabled": true,
+    "private_max_turns": 3,
+    "private_cooldown_sec": 5400.0,
+    "private_outreach_enabled": false,
+    "poke_cooldown_sec": 120.0
+  },
+  "group_poke_limit": {
+    "enabled": true,
+    "hourly_limit": 2,
+    "hourly_window_sec": 3600.0,
+    "burst_window_sec": 300.0,
+    "burst_limit": 5,
+    "exempt_master": true,
+    "hint_on_last_burst": true
+  },
+  "breathe": {
+    "group_interval_mult": 1.0,
+    "private_interval_mult": 1.0,
+    "private_daily_total_limit": 4,
+    "private_daily_master_limit": 2,
+    "sister_group_anti_collision_sec": 1800.0
+  },
+  "pressure": {
+    "threshold_mult": 1.0,
+    "group_debounce_wait": 3.0,
+    "direct_debounce_wait": 3.0,
+    "sister_spoke_relief_sec": 25.0,
+    "sister_spoke_relief_ratio": 0.35,
+    "interest_keywords": [
+      "游戏",
+      "Apex",
+      "二次元",
+      "动漫",
+      "番",
+      "吃",
+      "好饿",
+      "摸鱼",
+      "下班",
+      "B站",
+      "猫"
+    ]
+  },
+  "qzone_diary": {
+    "window_start_hour": 22,
+    "window_start_min": 15,
+    "window_span_mins": 90,
+    "master_like_remind_prob": 1.0
+  },
+  "sister_private_chat": {
+    "enabled": true,
+    "max_rounds": 3,
+    "daily_limit": 6,
+    "session_cooldown_sec": 5400.0,
+    "inbound_cooldown_sec": 120.0,
+    "active_session_ttl_sec": 900.0,
+    "quiet_start_hour": 23,
+    "quiet_start_min": 30,
+    "quiet_end_hour": 7,
+    "quiet_end_min": 30,
+    "stagger_delay_min_sec": 12.0,
+    "stagger_delay_max_sec": 32.0,
+    "triggers": {
+      "mood_enabled": true,
+      "mood_neg_dim_threshold": 55.0,
+      "mood_low_threshold": 42.0,
+      "mood_pos_dim_threshold": 75.0,
+      "mood_high_threshold": 82.0,
+      "group_recap_enabled": true,
+      "group_recap_min_turns": 4,
+      "group_recap_resonance_threshold": 5.0,
+      "group_recap_prob": 0.42,
+      "fallback_enabled": true,
+      "fallback_idle_hours": 3.5
+    }
+  }
+}

@@ -1,0 +1,18 @@
+[Unit]
+Description=Mihomo (Clash Meta) Service
+After=network-online.target
+Wants=network-online.target
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+User=root
+ExecStart=/usr/local/bin/mihomo -d /etc/mihomo
+ExecStartPost=-/usr/bin/python3 /home/your_user/qqAgent/force_global.py
+Restart=always
+RestartSec=5
+OOMScoreAdjust=-500
+LimitNOFILE=1048576
+
+[Install]
+WantedBy=multi-user.target
