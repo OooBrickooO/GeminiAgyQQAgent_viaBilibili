@@ -16,6 +16,9 @@ import json
 import time
 import sqlite3
 import datetime
+from contextlib import closing
+from pathlib import Path
+from social import vector_store as vectors
 from config import AGENT_NAME, BOT_QQ, FEATURE_DESKPET, LONG_TERM_DB_FILE, MASTER_QQ, PROFILES_FILE
 from social.mid_term_memory import (
     _PRIVATE_RECALL_CUES,
@@ -179,18 +182,14 @@ def upsert_permanent_fact(
     clean_key = (fact_key or "").strip()
     clean_cat = (category or "user_fact").strip()
     clean_kw = (keywords or "").strip()
-    clean_scene = str(source_scene or "").strip()
-    if not clean_scene:
-        if target_str.startswith("group_"):
-            clean_scene = target_str
-        else:
-            lock_type = os.environ.get("QQ_LOCKED_TARGET_TYPE", "").strip()
-            lock_id = os.environ.get("QQ_LOCKED_TARGET_ID", "").strip()
-            if lock_type == "private":
-                clean_scene = f"private_{lock_id}" if lock_id else "private"
-            elif lock_type == "group" and lock_id:
-                clean_scene = f"group_{lock_id}"
+    clean_scene = vectors.memory_scene(source_scene, target_str)
+    result = _write_fact(target_str, clean_content, clean_cat, clean_kw, clean_key, clean_scene)
+    if result and vectors.public_context(clean_scene, target_str):
+        vectors.schedule(_index_public_fact(result["id"]))
+    return result
 
+
+def _write_fact(target_str, clean_content, clean_cat, clean_kw, clean_key, clean_scene):
     now_dt = datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(hours=8)
     now_str = now_dt.strftime("%Y-%m-%d %H:%M")
     now_ts = now_dt.timestamp()
@@ -198,20 +197,15 @@ def upsert_permanent_fact(
     try:
         conn = _get_conn()
         superseded_old_content = None
-        with conn:
+        with closing(conn), conn:
+            conn.execute("BEGIN IMMEDIATE")
             # 1. 检查是否完全重复
             existing = conn.execute(
                 "SELECT id, content, source_scene FROM permanent_facts WHERE target_id = ? AND status = 'active'",
                 (target_str,)
             ).fetchall()
             for r in existing:
-                if r["content"].strip() == clean_content:
-                    if clean_scene and not (r["source_scene"] or "").strip():
-                        conn.execute(
-                            "UPDATE permanent_facts SET source_scene = ? WHERE id = ?",
-                            (clean_scene, r["id"])
-                        )
-                    conn.close()
+                if r["content"].strip() == clean_content and (r["source_scene"] or "") == clean_scene:
                     return {"id": r["id"], "action": "duplicate_skipped", "content": clean_content}
 
             # 2. 插入新记录
@@ -256,7 +250,6 @@ def upsert_permanent_fact(
                             "UPDATE permanent_facts SET status = 'superseded', superseded_by = ? WHERE id = ?",
                             (new_id, stale_row["id"])
                         )
-        conn.close()
         return {
             "id": new_id,
             "action": "superseded_old" if superseded_old_content else "inserted",
@@ -266,6 +259,23 @@ def upsert_permanent_fact(
     except Exception as e:
         print(f"⚠️ 写入长效记忆失败: {e}")
         return {}
+
+
+async def _index_public_fact(fid):
+    if vectors.get_vector("l3_public", fid) is not None:
+        return
+    with closing(_get_conn()) as conn:
+        row = conn.execute("SELECT * FROM permanent_facts WHERE id=?", (fid,)).fetchone()
+    if not row:
+        return
+    text = " ".join(filter(None, (row["content"], row["keywords"])))
+    embedded = await vectors.embed([text], row["source_scene"], row["target_id"], title=row["fact_key"] or "永久事实")
+    if embedded:
+        # 删除和异步写回可能交错。以事实表写锁串行确认该 ID 仍存在。
+        with closing(_get_conn()) as conn, conn:
+            conn.execute("BEGIN IMMEDIATE")
+            if conn.execute("SELECT 1 FROM permanent_facts WHERE id=?", (fid,)).fetchone():
+                vectors.upsert_vector("l3_public", fid, vectors.content_hash(text), embedded[0])
 
 
 def record_chat_archive(
@@ -280,6 +290,9 @@ def record_chat_archive(
     支撑毫秒级跨月跨年原话搜索，彻底替代慢速扫描 transcript.jsonl。
     """
     clean = re.sub(r'\[CQ:image,[^\]]+\]', '[图片]', str(raw_text or "")).strip()
+    if not is_bot and "[图片#img_" in clean:
+        from social.image_vault import confirm_image_source
+        confirm_image_source(str(chat_id), sender_id, raw_text)
     clean = re.sub(r'\[CQ:[^\]]+\]', '', clean).strip()
     if not clean or len(clean) < 2:
         return
@@ -315,6 +328,7 @@ def delete_permanent_fact(fact_id: int) -> bool:
             cur = conn.execute("DELETE FROM permanent_facts WHERE id = ?", (fid,))
             deleted_count = cur.rowcount
             conn.execute("DELETE FROM permanent_facts_fts WHERE fact_id = ?", (str(fid),))
+            vectors.delete_vector("l3_public", fid)
         conn.close()
         return deleted_count > 0
     except Exception as e:
@@ -322,7 +336,7 @@ def delete_permanent_fact(fact_id: int) -> bool:
         return False
 
 
-def fulfill_permanent_fact(fact_id: int, resolution_note: str = "") -> dict:
+def fulfill_permanent_fact(fact_id: int, resolution_note: str = "", *, active_only=False) -> dict:
     """
     将指定的 L3 永久事实/约定标记为已兑现完成 (status='fulfilled')：
     - 从常驻提示词注入中立即撤下（不再反复冒泡追问）；
@@ -342,14 +356,16 @@ def fulfill_permanent_fact(fact_id: int, resolution_note: str = "") -> dict:
             return {"ok": False, "error": f"未找到 L3 记忆 ID={fid}"}
         if row["status"] == "fulfilled":
             conn.close()
-            return {"ok": True, "already_fulfilled": True, "id": fid, "content": row["content"]}
+            return {"ok": not active_only, "already_fulfilled": True, "id": fid, "content": row["content"]}
 
         with conn:
-            conn.execute(
-                "UPDATE permanent_facts SET status = 'fulfilled', fulfilled_at = ? WHERE id = ?",
-                (now_str, fid)
+            changed = conn.execute(
+                """UPDATE permanent_facts SET status='fulfilled', fulfilled_at=?
+                   WHERE id=? AND (?=0 OR status='active')""", (now_str, fid, active_only)
             )
         conn.close()
+        if not changed.rowcount:
+            return {"ok": False, "id": fid}
         return {
             "ok": True,
             "id": fid,
@@ -364,7 +380,8 @@ def fulfill_permanent_fact(fact_id: int, resolution_note: str = "") -> dict:
         return {"ok": False, "error": str(e)}
 
 
-def fulfill_permanent_facts_by_keyword(target_id: str, keyword: str, resolution_note: str = "") -> list[dict]:
+def fulfill_permanent_facts_by_keyword(target_id: str, keyword: str, resolution_note: str = "",
+                                       *, source_scene=None) -> list[dict]:
     """按目标对象与关键词（支持子串与核心词元重合匹配）核销活跃的 L3 约定/待办"""
     init_long_term_db()
     clean_kw = (keyword or "").strip().lower()
@@ -373,6 +390,7 @@ def fulfill_permanent_facts_by_keyword(target_id: str, keyword: str, resolution_
     uid = str(target_id or "").strip()
     kw_tokens = set(extract_query_tokens(clean_kw))
     matched_results = []
+    scene = vectors.locked_scene() if source_scene is None else source_scene
     try:
         conn = _get_conn()
         if uid and uid not in ("auto", "all"):
@@ -390,17 +408,27 @@ def fulfill_permanent_facts_by_keyword(target_id: str, keyword: str, resolution_
                    WHERE status = 'active'
                    ORDER BY timestamp DESC LIMIT 40"""
             ).fetchall()
+        semantic_ids = set()
+        if vectors.public_context(scene, uid) and vectors.indexed_hashes("l3_public"):
+            qv = vectors.query_vector(clean_kw, scene, uid)
+            promises = conn.execute("""SELECT * FROM permanent_facts WHERE status='active'
+                AND category='shared_promise' AND source_scene=?
+                AND (? IN ('', 'auto', 'all') OR target_id=?)""", (scene, uid, uid)).fetchall()
+            eligible = {str(r["id"]): r for r in promises if vectors.public_context(scene, r["target_id"])}
+            semantic_ids = {i for i, _ in vectors.search_topk("l3_public", qv, len(eligible), .82, item_ids=eligible)}
+            known = {str(r["id"]) for r in rows}
+            rows.extend(eligible[i] for i in semantic_ids - known)
         conn.close()
 
         for r in rows:
             blob = f"{r['fact_key']} {r['content']} {r['keywords']}".lower()
-            hit = clean_kw in blob
+            hit = clean_kw in blob or str(r["id"]) in semantic_ids
             if not hit and kw_tokens:
                 row_tokens = set(extract_query_tokens(blob))
                 if row_tokens and len(kw_tokens & row_tokens) / max(1, len(kw_tokens)) >= 0.55:
                     hit = True
             if hit:
-                res = fulfill_permanent_fact(r["id"], resolution_note=resolution_note)
+                res = fulfill_permanent_fact(r["id"], resolution_note=resolution_note, active_only=True)
                 if res.get("ok"):
                     matched_results.append(res)
     except Exception as e:
@@ -805,6 +833,59 @@ def build_group_private_bridge_context(
     return "\n".join(sections), matched_tokens
 
 
+def _rank_facts(conn, lexical, query_vec, scene, target, limit, *, radar=False):
+    """两个独立榜单按 1/(60+名次) 融合。向量候选限定在可见的事实和通道。"""
+    if query_vec is None:
+        return lexical[:limit]
+    clauses = ["source_scene != ''", "source_scene NOT LIKE 'private%'"]
+    params = []
+    if scene.startswith("group_"):
+        clauses += ["(source_scene NOT GLOB 'group_*' OR source_scene=?)",
+                    "(target_id NOT GLOB 'group_*' OR target_id=?)",
+                    "(category!='shared_promise' OR source_scene=?)"]
+        params += [scene, scene, scene]
+    if radar:
+        clauses += ["status='active'", "source_scene=?", "target_id IN (?, ?)"]
+        params += [scene, scene, target]
+    elif target not in ("", "auto", "all"):
+        clauses.append("target_id=?")
+        params.append(target)
+    eligible = {}
+    for row in conn.execute("SELECT id, source_scene, target_id FROM permanent_facts WHERE " + " AND ".join(clauses), params):
+        pair = row["source_scene"], row["target_id"]
+        eligible.setdefault(pair, []).append(str(row["id"]))
+    ids = [i for (src, tid), items in eligible.items() if vectors.public_context(src, tid) for i in items]
+    semantic = vectors.search_topk("l3_public", query_vec, limit * 4, .52, item_ids=ids)
+    if not semantic:
+        return lexical[:limit]
+    rows = {str(r["id"]): r for r in lexical}
+    ranked_ids = [i for i, _ in semantic]
+    placeholders = ",".join("?" for _ in ranked_ids)
+    for r in conn.execute(f"SELECT * FROM permanent_facts WHERE id IN ({placeholders})", ranked_ids):
+        rows[str(r["id"])] = r
+    scores = {}
+    for ranking in ([str(r["id"]) for r in lexical], ranked_ids):
+        for rank, i in enumerate(ranking, 1):
+            scores[i] = scores.get(i, 0.) + 1 / (60 + rank)
+    return [rows[i] for i in sorted(scores, key=scores.get, reverse=True) if i in rows][:limit]
+
+
+def _bili_search_lines(query_vec, limit):
+    from config import BILI_NOTES_DIR
+
+    lines = []
+    for bvid, _ in vectors.search_topk("bili_notes", query_vec, limit, .52):
+        if not re.fullmatch(r"BV[A-Za-z0-9]+", bvid):
+            continue
+        try:
+            note = json.loads((Path(BILI_NOTES_DIR) / f"{bvid}.json").read_text(encoding="utf-8"))
+            if isinstance(note, dict) and note.get("bvid") == bvid:
+                lines.append(f"- {note.get('title', '')}（{bvid}） {note.get('summary_points', '')} https://www.bilibili.com/video/{bvid}")
+        except (OSError, ValueError):
+            continue
+    return lines
+
+
 def build_memory_radar_hint(
     query_text: str,
     chat_id_str: str = "",
@@ -841,12 +922,26 @@ def build_memory_radar_hint(
         conn = _get_conn()
         # 1. 优先探测本群内部梗/黑话库 (Group Cultural Meme Flashback)
         if chat_id_str and str(chat_id_str).startswith("group_"):
+            if vectors.public_context(chat_id_str) and vectors.indexed_hashes("l3_public"):
+                qv = vectors.query_vector(query_text, chat_id_str, prompt=True)
+                expr = _build_fts_or_expr(q_tokens)
+                if qv is not None and expr:
+                    lexical = conn.execute("""SELECT pf.* FROM permanent_facts_fts f
+                        JOIN permanent_facts pf ON pf.id=CAST(f.fact_id AS INTEGER)
+                        WHERE f.segmented_text MATCH ? AND pf.status='active'
+                        AND pf.source_scene=? AND pf.target_id IN (?, ?)
+                        ORDER BY bm25(permanent_facts_fts) LIMIT 12""",
+                        (expr, chat_id_str, chat_id_str, str(sender_id))).fetchall()
+                    ranked = _rank_facts(conn, lexical, qv, chat_id_str, str(sender_id), 1, radar=True)
+                    if ranked:
+                        conn.close()
+                        return f"\n💡 【记忆雷达提示】本群相关记忆 [#L3:{ranked[0]['id']}]：{ranked[0]['content']}"
             meme_rows = conn.execute(
                 """SELECT fact_key, content, keywords
                    FROM permanent_facts
-                   WHERE target_id = ?
+                   WHERE target_id = ? AND status='active' AND (source_scene='' OR source_scene=?)
                    ORDER BY timestamp DESC LIMIT 15""",
-                (str(chat_id_str),)
+                (str(chat_id_str), str(chat_id_str))
             ).fetchall()
             for m_row in meme_rows:
                 kw_raw = f"{m_row['fact_key'].replace('群梗.', '')} {m_row['keywords']}"
@@ -921,7 +1016,8 @@ def search_long_term_and_archive(
     query: str,
     target_id: str = "auto",
     include_archive: bool = True,
-    limit: int = 8
+    limit: int = 8,
+    *, source_scene: str = ""
 ) -> str:
     """
     毫秒级混合检索工具实现（同时搜索 L3 永久事实库含历史演进 + 全量历史聊天归档库；支持 target_id 过滤与通道隐私隔离）。
@@ -948,12 +1044,15 @@ def search_long_term_and_archive(
     if not tokens:
         tokens = [clean_q]
 
-    fts_terms = []
-    for t in tokens[:5]:
-        seg = _segment_for_fts(t)
-        if seg:
-            fts_terms.append(f'({seg})')
-    fts_expr = " OR ".join(fts_terms) if fts_terms else _segment_for_fts(clean_q)
+    fts_expr = _build_fts_or_expr(tokens) or _segment_for_fts(clean_q)
+    scene = source_scene or vectors.locked_scene()
+    if not cur_group_scene and scene.startswith("group_"):
+        cur_group_scene = scene
+    qv = None
+    search_bili = clean_target in ("", "auto", "all", "bili_notes", "bili_surf")
+    if vectors.public_context(scene, clean_target) and (vectors.indexed_hashes("l3_public")
+            or (search_bili and vectors.indexed_hashes("bili_notes"))):
+        qv = vectors.query_vector(clean_q, scene, clean_target)
 
     results_out = []
     try:
@@ -971,7 +1070,7 @@ def search_long_term_and_archive(
                        ORDER BY bm25(permanent_facts_fts) LIMIT ?""",
                     (fts_expr, clean_target, fetch_limit)
                 ).fetchall()
-            if not fact_rows:
+            else:
                 fact_rows = conn.execute(
                     """SELECT pf.id, pf.target_id, pf.category, pf.fact_key, pf.content, pf.source_scene, pf.created_at, pf.status
                        FROM permanent_facts_fts fts
@@ -986,9 +1085,10 @@ def search_long_term_and_archive(
             fact_rows = conn.execute(
                 """SELECT id, target_id, category, fact_key, content, source_scene, created_at, status
                    FROM permanent_facts
-                   WHERE content LIKE ? OR keywords LIKE ? OR fact_key LIKE ?
+                   WHERE (content LIKE ? OR keywords LIKE ? OR fact_key LIKE ?)
+                   AND (? IN ('', 'auto', 'all') OR target_id=?)
                    ORDER BY timestamp DESC LIMIT ?""",
-                (like_pat, like_pat, like_pat, fetch_limit)
+                (like_pat, like_pat, like_pat, clean_target, clean_target, fetch_limit)
             ).fetchall()
 
         sister_map = get_sister_qq_map()
@@ -1020,9 +1120,8 @@ def search_long_term_and_archive(
                 if cat == "shared_promise" and sc != cur_group_scene and not (is_caller_private or is_sister_private):
                     continue
                 filtered_facts.append(r)
-            fact_rows = filtered_facts[:limit]
-        else:
-            fact_rows = fact_rows[:limit]
+            fact_rows = filtered_facts
+        fact_rows = _rank_facts(conn, fact_rows, qv, cur_group_scene or scene, clean_target, limit)
 
         if fact_rows:
             results_out.append("=== 📌 [L3 永久长效记忆库匹配结果] ===")
@@ -1046,6 +1145,11 @@ def search_long_term_and_archive(
                 results_out.append(
                     f"- {st_tag}{priv_tag} [#L3:{r['id']} | 对象:{r['target_id']} | 记录于 {r['created_at']}] {fk_tag}{r['content']}"
                 )
+
+        if qv is not None and search_bili:
+            notes = _bili_search_lines(qv, min(3, limit))
+            if notes:
+                results_out.extend(["=== B站冲浪手账 ===", *notes])
 
         # 2. 搜索全量历史聊天归档表 chat_archive_fts
         if include_archive:

@@ -17,7 +17,9 @@ import asyncio
 import datetime
 import json
 import os
+from pathlib import Path
 import random
+import re
 import time
 from typing import Any, Callable, Dict, Optional, Tuple
 
@@ -25,8 +27,11 @@ from config import (
     AGENT_FULL_NAME,
     AGENT_ID,
     AGENT_NAME,
+    AGENT_PERSONA_TEXT,
+    AGENTS_DIR,
     BOT_QQ,
     CHAT_STATE_FILE,
+    FEATURE_GAMES,
     FEATURE_SANDBOX,
     SISTER_AGENTS,
     SISTER_INTERACTION_CFG,
@@ -34,9 +39,12 @@ from config import (
     get_allowed_groups,
     get_sister_info,
 )
+from core import free_api_gateway
 
 # 防止同进程内重复挂起多个延迟触发任务
 _PENDING_DELAYED_TRIGGERS: set[str] = set()
+# 仅保留本场上一句已确认发出的云端回复，供下一句承接；私聊归档不随提示词回传。
+_LAST_SISTER_REPLY: dict[str, str] = {}
 # 入口注入串门回调，核心会话状态机不依赖 social。
 on_sister_visit: Optional[Callable[[str], object]] = None
 
@@ -315,6 +323,7 @@ def evaluate_inbound_sister_private_turn(
         return False, max_rounds, max_rounds, False, "daily_hard_cap"
 
     # 开启全新接收会话（计入第 1/3 轮，并同步锁定我方主动发起冷却）
+    _LAST_SISTER_REPLY.pop(uid, None)
     is_final = 1 >= max_rounds
     meta["today_sessions"] = int(meta.get("today_sessions", 0) or 0) + 1
     meta["last_session_start_ts"] = now
@@ -362,6 +371,11 @@ def build_sister_turn_guidance(
 ) -> str:
     """生成高密度、充分利用 3 轮额度的姐妹私聊情境引导。"""
     remaining_after = max(0, max_rounds - cur_turn)
+    if cur_turn == 1 and role == "initiator":
+        return (
+            f"你主动找{s_label} {s_name}开聊，这是第 1/{max_rounds} 轮。直接说起这件事，"
+            + ("留个具体话头给她接。" if remaining_after else "用一句完整的话说出心意。")
+        )
     if cur_turn == 1 and not is_final:
         return (
             f"【姐妹私聊悄悄话 · 第 1/{max_rounds} 轮】：这是你的{s_label} {s_name}({sender_id}) 发来的私聊。\n"
@@ -387,6 +401,88 @@ def build_sister_turn_guidance(
 # ============================================================
 # 2. 主动发起姐妹私聊：状态判定、话头生成与调度执行
 # ============================================================
+async def try_sister_text_turn(sister_qq: str, text: str, guidance: str, *, source_scene: str) -> bool:
+    """仅接收本轮姐妹原文或来源已核实的话头。返回 False 时由原入口调用 trigger_ai。"""
+    from core import intent_router
+    from core.agent_profile import get_default_mi_persona, get_default_sister_persona
+    from core.napcat_client import send_private_msg_raw
+    from core.state_manager import record_bot_spoke_persistent
+    from social.long_term_memory import record_chat_archive
+
+    chat_id = f"private_{sister_qq}"
+    previous_reply = _LAST_SISTER_REPLY.pop(sister_qq, "")
+    privacy = {"chat_id": chat_id, "sender_id": sister_qq, "source_scene": source_scene}
+    if not source_scene or not text.strip() or not guidance:
+        return False
+    if not free_api_gateway.is_cloud_free_tier_allowed(**privacy):
+        return False
+    sis = get_sister_info(sister_qq)  # 只按实际发送方 QQ 匹配
+    if not sis or not free_api_gateway.is_feature_enabled("sister_chat_enabled"):
+        return False
+    tool_cues = (intent_router.RE_BILI, intent_router.RE_URL_LINK, intent_router.RE_GROUP_ADMIN,
+                 intent_router.RE_SYSTEM_ADMIN, intent_router.RE_DESKPET, intent_router.RE_GAME,
+                 intent_router.RE_TRENDS, intent_router.RE_SANDBOX_ROOM, intent_router.RE_SENSITIVE_TOOL_CUES,
+                 intent_router.RE_DEEP_MEMORY_CUES)
+    if ("[CQ:" in text or re.search(r"【回复 @|\[图片|表情包|搜一下|查一下|发.{0,4}(图|文件)|戳一下|private_\d+", text)
+            or any(pattern.search(text) for pattern in tool_cues)):
+        return False
+    try:
+        if FEATURE_GAMES:
+            from toys.board_games import has_active_game
+            if has_active_game(chat_id):
+                return False
+        # 只加载对方公开的人设文稿，无须加载其身份配置、私聊记忆或工具上下文。
+        aid = str(sis.get("agent_id", ""))
+        if not re.fullmatch(r"[\w-]+", aid):
+            return False
+        persona_file = Path(AGENTS_DIR) / aid / "persona.md"
+        if persona_file.is_file():
+            peer_persona = persona_file.read_text(encoding="utf-8")
+        else:
+            peer_persona = get_default_mi_persona() if aid == "mi" else get_default_sister_persona()
+        prior = f"\n你上一轮发出的话：{previous_reply}" if previous_reply else ""
+        result = await free_api_gateway.generate_text_or_json(
+            "fast_extract", f"{guidance}{prior}\n本轮聊天内容：\n{text}",
+            system_instruction=(
+                f"你扮演{AGENT_FULL_NAME}。你的人设：\n{AGENT_PERSONA_TEXT}\n"
+                f"对方的人设（仅供理解对方）：\n{peer_persona}\n"
+                "只输出自己要发的一条自然简短的纯文字。需要查询记忆、外部信息、发图或任何工具时，"
+                "返回 needs_local_tools=true 并留空 reply。"
+            ),
+            json_schema={"type": "object", "properties": {
+                "needs_local_tools": {"type": "boolean"}, "reply": {"type": "string"}},
+                "required": ["needs_local_tools", "reply"]},
+            privacy_ctx=privacy,
+        )
+        payload = result.get("json") if result.get("ok") else None
+        if not isinstance(payload, dict) or payload.get("needs_local_tools") is not False:
+            return False
+        reply = payload.get("reply")
+        if not isinstance(reply, str) or not reply.strip() or "[CQ:" in reply:
+            return False
+        reply = reply.strip()
+    except Exception:
+        return False
+
+    try:
+        receipt = json.loads(await send_private_msg_raw(int(sister_qq), reply))
+    except Exception:
+        receipt = None
+    if isinstance(receipt, dict) and receipt.get("status") == "failed":
+        return False
+    if not isinstance(receipt, dict) or receipt.get("status") != "ok":
+        # 请求发出后若回执丢失，重新拉起 agy 可能造成同一轮发两次。
+        print("⚠️ [姐妹私聊] OneBot 发送结果未知，跳过本轮重发。")
+        return True
+    _LAST_SISTER_REPLY[sister_qq] = reply
+    try:
+        record_chat_archive(chat_id, BOT_QQ, AGENT_NAME, reply, is_bot=True)
+        record_bot_spoke_persistent(chat_id, reply)
+    except Exception:
+        print("⚠️ [姐妹私聊] 消息已发出，记录本轮回复失败。")
+    return True
+
+
 def can_initiate_sister_chat(force: bool = False, now_ts: Optional[float] = None) -> Tuple[bool, str]:
     """校验当前是否允许主动向姐妹发起私聊。返回 (ok, reason_if_blocked)。"""
     cfg = get_sister_chat_config()
@@ -423,10 +519,10 @@ def can_initiate_sister_chat(force: bool = False, now_ts: Optional[float] = None
     return True, ""
 
 
-def _build_fallback_sister_topic(s_label: str, s_name: str) -> Tuple[str, str]:
+def _build_fallback_sister_topic(s_label: str, s_name: str, chat_id: str) -> Tuple[str, str, str]:
     """Trigger D 保底姐妹茶话会：从当日心情、近期 L2 记忆或晚间卧谈会抽取自然话头。"""
     now_bj = _beijing_now()
-    options: list[Tuple[str, str]] = []
+    options: list[Tuple[str, str, str]] = []
 
     try:
         from social.mood_manager import BASELINE_MOOD, dim_feel_phrase, get_decayed_mood_state, mood_band_phrase
@@ -439,6 +535,7 @@ def _build_fallback_sister_topic(s_label: str, s_name: str) -> Tuple[str, str]:
             options.append((
                 f"分享此刻心情（{mood_band_phrase(mood)}）",
                 f"你现在感觉{mood_band_phrase(mood)}{('，带着点' + dim_str) if dim_str else ''}，因为早些时候「{reason}」。直接跟{s_label} {s_name} 唠唠这件事和你的真实想法！",
+                str(view.get("last_source_scene") or ""),
             ))
     except Exception:
         pass
@@ -456,16 +553,21 @@ def _build_fallback_sister_topic(s_label: str, s_name: str) -> Tuple[str, str]:
                 continue
             txt = str(e.get("text", "") or "").strip()
             src = str(e.get("source_scene", "") or "").strip()
-            # 保护第三方好友私密私聊不外泄，仅取公开群/公共/主人/姐妹相关记忆
-            if src.startswith("private_") and not src.endswith(str(get_primary_sister().get("qq", ""))):
+            if src.startswith("private_") and src != chat_id:
                 continue
             if len(txt) >= 8:
-                recent_l2.append(txt)
+                target = str(e.get("target_id") or "")
+                context_id = target if target.startswith(("group_", "private_")) and target != "group_common" else chat_id
+                allowed = src and free_api_gateway.is_cloud_free_tier_allowed(
+                    chat_id=context_id, source_scene=src, contains_master_private=e.get("contains_master_private", False),
+                )
+                recent_l2.append((txt, src if allowed else ""))
         if recent_l2:
-            picked = random.choice(recent_l2[-5:])
+            picked, source_scene = random.choice(recent_l2[-5:])
             options.append((
                 "聊起最近记住的一件小事",
                 f"你突然想起最近发生的一件有意思的事：「{picked}」，顺手私聊找{s_label} {s_name} 聊聊感想或听听她的看法。",
+                source_scene,
             ))
     except Exception:
         pass
@@ -474,16 +576,19 @@ def _build_fallback_sister_topic(s_label: str, s_name: str) -> Tuple[str, str]:
         options.append((
             "姐妹睡前卧谈会",
             f"快到晚上了，像现实里姐妹睡前唠嗑那样，直接抛一个今晚的小感想（比如今天累不累、刚听到的歌、想吃夜宵或吐槽主人最近的趣事）找{s_label} {s_name} 聊两句。",
+            chat_id,
         ))
     elif 11 <= now_bj.hour <= 14:
         options.append((
             "午间摸鱼吐槽",
             f"午饭/午休摸鱼时间，直接跟{s_label} {s_name} 分享你今天的小日常（比如纠结吃啥、有点犯困或突然手痒想玩点啥），抛出具体话头让她好接。",
+            chat_id,
         ))
     else:
         options.append((
             "姐妹日常悄悄话",
             f"有一阵没和{s_label} {s_name} 私下唠嗑了，直接挑一个你此刻真实的小念头（比如刚在群里看到的趣事、最近迷上的歌/美食/棋局、或者对主人的小吐槽）自然开聊。",
+            chat_id,
         ))
 
     return random.choice(options)
@@ -494,6 +599,7 @@ async def initiate_sister_private_chat(
     reason: str = "",
     topic_hint: str = "",
     force: bool = False,
+    *, source_scene: str = "",
 ) -> Dict[str, Any]:
     """
     主动发起一次 3 轮姐妹私聊（发起即登记为第 1/3 轮）。
@@ -510,7 +616,7 @@ async def initiate_sister_private_chat(
     s_label = str(sis.get("relation_label") or "姊妹")
     chat_id_str = f"private_{sister_qq}"
 
-    from attention.debounce_queue import CHAT_LOCKS, DEBOUNCE_QUEUES, is_channel_busy, trigger_ai
+    from attention.debounce_queue import CHAT_LOCKS, DEBOUNCE_QUEUES, INFLIGHT_TURNS, is_channel_busy, trigger_ai
 
     if is_channel_busy(chat_id_str) or chat_id_str in DEBOUNCE_QUEUES:
         return {"ok": False, "skipped": True, "reason": f"通道 {chat_id_str} 当前正在对话或防抖中"}
@@ -520,12 +626,13 @@ async def initiate_sister_private_chat(
     now = time.time()
 
     if not topic_hint.strip():
-        fb_reason, fb_hint = _build_fallback_sister_topic(s_label, s_name)
+        fb_reason, fb_hint, source_scene = _build_fallback_sister_topic(s_label, s_name, chat_id_str)
         if not reason.strip():
             reason = fb_reason
         topic_hint = fb_hint
 
     # 登记发起会话：第 1/3 轮
+    _LAST_SISTER_REPLY.pop(sister_qq, None)
     meta = load_sister_chat_meta()
     _expire_stale_session_if_needed(meta, now, cfg)
     meta["today_sessions"] = int(meta.get("today_sessions", 0) or 0) + 1
@@ -586,6 +693,13 @@ async def initiate_sister_private_chat(
         async with CHAT_LOCKS[chat_id_str]:
             if is_channel_busy(chat_id_str) or chat_id_str in DEBOUNCE_QUEUES:
                 return
+            guidance = build_sister_turn_guidance(s_label, s_name, sister_qq, 1, max_rounds, max_rounds == 1, "initiator")
+            INFLIGHT_TURNS.add(chat_id_str)
+            try:
+                if await try_sister_text_turn(sister_qq, topic_hint, guidance, source_scene=source_scene):
+                    return
+            finally:
+                INFLIGHT_TURNS.discard(chat_id_str)
             await trigger_ai(
                 chat_id_str=chat_id_str,
                 group_id=0,
@@ -616,6 +730,7 @@ def schedule_delayed_sister_chat(
     topic_hint: str,
     delay_sec: float,
     dedup_key: str = "",
+    *, source_scene: str = "",
 ) -> bool:
     """挂起一个错峰延迟的姐妹私聊触发任务；到期时二次核验冷却与活跃会话防撞车。"""
     key = dedup_key or f"{trigger_kind}"
@@ -641,6 +756,7 @@ def schedule_delayed_sister_chat(
                 reason=reason,
                 topic_hint=topic_hint,
                 force=False,
+                source_scene=source_scene,
             )
         except asyncio.CancelledError:
             pass
@@ -731,6 +847,8 @@ def maybe_trigger_sister_chat_on_mood(
         topic_hint=topic_hint,
         delay_sec=delay,
         dedup_key="mood",
+        source_scene=(str(new_mood_state.get("last_source_scene") or "")
+                      if free_api_gateway.is_cloud_free_tier_allowed(source_scene=source_scene) else ""),
     )
 
 
@@ -739,6 +857,7 @@ def maybe_trigger_sister_chat_on_group_recap(
     turns_log: list,
     max_resonance: float = 0.0,
     dialogue_snippet: str = "",
+    *, source_scene: str = "",
 ) -> bool:
     """
     Trigger B · 同群热闹后私下复盘/吃瓜触发：
@@ -794,6 +913,7 @@ def maybe_trigger_sister_chat_on_group_recap(
         topic_hint=topic_hint,
         delay_sec=delay,
         dedup_key=f"group_recap_{group_id}",
+        source_scene=source_scene if source_scene == f"group_{group_id}" else "",
     )
 
 

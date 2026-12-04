@@ -7,7 +7,8 @@ workers/daily_memory.py — 03:00 每日守夜人：长中效记忆查漏补缺�
 """
 import re
 import json
-import uuid
+from collections import defaultdict, deque
+from contextlib import closing
 import datetime
 import asyncio
 from config import (
@@ -24,12 +25,156 @@ from config import (
     get_agy_env,
     is_sister_agent,
 )
+from core import free_api_gateway
 from core.agy_runner import GLOBAL_AGY_SEMAPHORE, OBSERVER_AGY_SEMAPHORE
 from social.affection import (
     USER_PROFILES, load_profiles, save_profiles, settle_daily_profiles
 )
 from social.mid_term_memory import add_mid_term_memory
 from social.long_term_memory import init_long_term_db, _get_conn, upsert_permanent_fact
+from workers.post_turn_observer import public_chat_excerpt
+
+
+_STRING = {"type": "STRING"}
+_WORDS = {"type": "ARRAY", "items": _STRING}
+
+
+def _records(**fields):
+    return {"type": "ARRAY", "items": {"type": "OBJECT", "properties": fields}}
+
+
+_MEMORY_SCHEMA = {"type": "OBJECT", "properties": {
+    "long_term_facts": _records(category=_STRING, fact_key=_STRING, content=_STRING,
+                                keywords=_STRING, source_scene=_STRING),
+    "mid_term_events": _records(text=_STRING, importance={"type": "NUMBER"}, tags=_WORDS,
+                                related=_WORDS, source_scene=_STRING),
+}, "required": ["long_term_facts", "mid_term_events"]}
+_MEME_SCHEMA = {"type": "OBJECT", "properties": {
+    "group_memes": _records(fact_key=_STRING, content=_STRING, keywords=_STRING),
+    "group_summaries": {"type": "ARRAY", "items": _STRING},
+}, "required": ["group_memes", "group_summaries"]}
+
+
+async def _daily_extract(prompt: str, schema: dict, public_scenes: tuple = ()) -> dict:
+    if public_scenes and all(
+        scene.startswith("group_") and free_api_gateway.is_cloud_free_tier_allowed(chat_id=scene)
+        for scene in public_scenes
+    ):
+        try:
+            response = await free_api_gateway.generate_text_or_json(
+                pool="primary_quality", prompt=prompt, json_schema=schema,
+                privacy_ctx={"chat_id": public_scenes[0]},
+            )
+            result = response.get("json")
+            if response.get("ok") and isinstance(result, dict) and all(
+                isinstance(result.get(key), list) for key in schema["required"]
+            ):
+                return result
+        except Exception as exc:
+            print(f"[夜间记忆] Free Tier 暂不可用，改用本地 agy ({type(exc).__name__})")
+
+    model_flags, _, _ = build_agy_model_flags(effort=BACKGROUND_AGY_EFFORT, allow_low=True)
+    async with OBSERVER_AGY_SEMAPHORE:
+        proc = await asyncio.create_subprocess_exec(
+            AGY_EXECUTABLE, *model_flags, "--dangerously-skip-permissions", "--prompt", prompt,
+            cwd=BASE_DIR, env={**get_agy_env(), "AGY_TOOL_DOMAINS": "none"},
+            stdin=asyncio.subprocess.DEVNULL, stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.DEVNULL,
+        )
+        try:
+            stdout, _ = await asyncio.wait_for(proc.communicate(), timeout=60)
+        finally:
+            if proc.returncode is None:
+                proc.kill()
+                await proc.wait()
+    return _extract_json_dict(stdout.decode("utf-8", errors="replace")) if proc.returncode == 0 else {}
+
+
+def _read_daily_batches(user_id_str: str, yesterday_str: str):
+    # 先分流再截取，避免活跃群的长日志把少量私聊挤出复盘窗口。
+    public, local = deque(maxlen=80), deque(maxlen=80)
+    routes = {}
+    meaningful = 0
+    with closing(_get_conn()) as conn:
+        rows = conn.execute(
+            """SELECT time_str, chat_id, sender_name, raw_text FROM chat_archive_fts
+               WHERE date_str = ? AND (sender_id = ? OR chat_id = ?)
+               ORDER BY time_str ASC, rowid ASC""",
+            (yesterday_str, user_id_str, f"private_{user_id_str}"),
+        )
+        for row in rows:
+            scene = str(row["chat_id"] or "")
+            if scene not in routes:
+                routes[scene] = (scene.startswith("group_")
+                                 and free_api_gateway.is_cloud_free_tier_allowed(chat_id=scene))
+            (public if routes[scene] else local).append(row)
+            meaningful += len(str(row["raw_text"] or "").strip()) >= 3
+    return meaningful, public, local
+
+
+async def _summarize_daily_batch(user_id_str: str, yesterday_str: str, rows, public: bool):
+    scenes = tuple(dict.fromkeys(str(row["chat_id"] or "") for row in rows))
+    log_lines = []
+    for row in rows:
+        raw = str(row["raw_text"] or "")
+        text = public_chat_excerpt(raw) if public else raw
+        log_lines.append(f"[{row['time_str']} | 场景:{row['chat_id']}] {row['sender_name']}: {text}")
+    log_text = "\n".join(log_lines)
+    prompt = (
+        f"你是{AGENT_FULL_NAME}（{AGENT_NAME}）的夜间记忆整理器。请阅读昨天 ({yesterday_str}) 你与用户({user_id_str})的对话记录，"
+        "提炼出值得补充归档的【L3 永久长效事实（上限2条，宁缺毋滥）】与【L2 中程温感动态（上限2条）】。\n"
+        "【2A 严格边界】：一次性短期计划/临时待办（如“凌晨升级”“明天面试”“周末出门”“待会修Bug”）严禁写入 L3 `long_term_facts`，只记录到 L2 `mid_term_events`；L3 仅存真正长期稳定的人物画像、身份偏好与久远重要约定。\n"
+        "请保留每条记忆对应的产生场景 `source_scene`（直接填对话记录中的场景标识，如 `private_xxx` 或 `group_xxx`）。\n"
+        "如果昨天只是普通打招呼或已经没有新事实，返回空列表即可。严禁调用任何工具，严格只输出如下 JSON：\n"
+        "```json\n"
+        "{\n"
+        "  \"long_term_facts\": [\n"
+        "    {\"category\": \"user_fact\", \"fact_key\": \"ta.某方面\", \"content\": \"具体长期事实\", \"keywords\": \"同义词1 同义词2\", \"source_scene\": \"\"}\n"
+        "  ],\n"
+        "  \"mid_term_events\": [\n"
+        "    {\"text\": \"近期发生的具体事件动态\", \"importance\": 0.65, \"tags\": [\"标签1\"], \"related\": [\"扩词1\", \"扩词2\"], \"source_scene\": \"\"}\n"
+        "  ]\n"
+        "}\n"
+        "```\n\n"
+        f"昨日对话记录：\n{log_text}"
+    )
+    res_dict = await _daily_extract(prompt, _MEMORY_SCHEMA, scenes if public else ())
+
+    def source_scene(item):
+        if len(scenes) == 1 and (public or scenes[0].startswith("private_")):
+            return scenes[0]
+        proposed = str(item.get("source_scene") or "").strip()
+        if public and proposed in scenes:
+            return proposed
+        # 混合的非公开批次不能由模型改标成群聊，也不猜测来源不明的旧记录。
+        master_scene = f"private_{MASTER_QQ}"
+        return master_scene if master_scene in scenes else "local_only"
+
+    for lf in (res_dict.get("long_term_facts") or [])[:2]:
+        if isinstance(lf, dict) and lf.get("content"):
+            lf_scene = source_scene(lf)
+            upsert_permanent_fact(
+                target_id=str(user_id_str),
+                content=str(lf.get("content")),
+                category=str(lf.get("category", "user_fact")),
+                keywords=str(lf.get("keywords", "")),
+                fact_key=str(lf.get("fact_key", "")),
+                source_scene=lf_scene
+            )
+            print(f"🏛️ [夜间L3长效沉淀] 用户 {user_id_str} (来源:{lf_scene}): {lf.get('content')}")
+
+    for me in (res_dict.get("mid_term_events") or [])[:2]:
+        if isinstance(me, dict) and me.get("text"):
+            me_scene = source_scene(me)
+            add_mid_term_memory(
+                target_id=str(user_id_str),
+                text=str(me.get("text")),
+                importance=float(me.get("importance", 0.6) or 0.6),
+                tags=me.get("tags") or [],
+                related=me.get("related") or [],
+                source_scene=me_scene
+            )
+            print(f"🫧 [夜间L2中程沉淀] 用户 {user_id_str} (来源:{me_scene}): {me.get('text')}")
 
 
 def get_beijing_now() -> datetime.datetime:
@@ -155,99 +300,25 @@ async def daily_memory_summarization_worker():
                 if float(p.get("affection", 0.0)) < 200.0 and str(user_id_str) != str(MASTER_QQ) and not is_sis_user:
                     continue
 
-                conn = _get_conn()
-                rows = conn.execute(
-                    """SELECT time_str, chat_id, sender_name, raw_text
-                       FROM chat_archive_fts
-                       WHERE date_str = ? AND (sender_id = ? OR chat_id = ?)
-                       ORDER BY time_str ASC LIMIT 120""",
-                    (yesterday_str, str(user_id_str), f"private_{user_id_str}")
-                ).fetchall()
-                conn.close()
-
-                meaningful_rows = [r for r in rows if len(str(r["raw_text"] or "").strip()) >= 3]
+                meaningful, public, local = await asyncio.to_thread(
+                    _read_daily_batches, str(user_id_str), yesterday_str,
+                )
                 is_master_user = str(user_id_str) == str(MASTER_QQ)
                 is_uncalibrated = not bool(p.get("is_calibrated", True))
                 min_rows = 4 if (is_master_user or is_uncalibrated or is_sis_user) else 12
-                if len(meaningful_rows) < min_rows:
+                if meaningful < min_rows:
                     continue
 
-                recent_rows = rows[-80:]
-                distinct_chats = {str(r["chat_id"]).strip() for r in recent_rows if r["chat_id"]}
-                default_scene = (
-                    list(distinct_chats)[0]
-                    if len(distinct_chats) == 1
-                    else f"private_{user_id_str}"
-                )
-                log_lines = [f"[{r['time_str']} | 场景:{r['chat_id']}] {r['sender_name']}: {r['raw_text']}" for r in recent_rows]
-                log_text = "\n".join(log_lines)
-
-                prompt = (
-                    f"你是{AGENT_FULL_NAME}（{AGENT_NAME}）的夜间记忆整理器。请阅读昨天 ({yesterday_str}) 你与用户({user_id_str})的对话记录，"
-                    "提炼出值得补充归档的【L3 永久长效事实（上限2条，宁缺毋滥）】与【L2 中程温感动态（上限2条）】。\n"
-                    "【2A 严格边界】：一次性短期计划/临时待办（如“凌晨升级”“明天面试”“周末出门”“待会修Bug”）严禁写入 L3 `long_term_facts`，只记录到 L2 `mid_term_events`；L3 仅存真正长期稳定的人物画像、身份偏好与久远重要约定。\n"
-                    "请保留每条记忆对应的产生场景 `source_scene`（直接填对话记录中的场景标识，如 `private_xxx` 或 `group_xxx`）。\n"
-                    "如果昨天只是普通打招呼或已经没有新事实，返回空列表即可。严禁调用任何工具，严格只输出如下 JSON：\n"
-                    "```json\n"
-                    "{\n"
-                    "  \"long_term_facts\": [\n"
-                    "    {\"category\": \"user_fact\", \"fact_key\": \"ta.某方面\", \"content\": \"具体长期事实\", \"keywords\": \"同义词1 同义词2\", \"source_scene\": \"\"}\n"
-                    "  ],\n"
-                    "  \"mid_term_events\": [\n"
-                    "    {\"text\": \"近期发生的具体事件动态\", \"importance\": 0.65, \"tags\": [\"标签1\"], \"related\": [\"扩词1\", \"扩词2\"], \"source_scene\": \"\"}\n"
-                    "  ]\n"
-                    "}\n"
-                    "```\n\n"
-                    f"昨日对话记录：\n{log_text}"
-                )
-
-                try:
-                    model_flags, _, _ = build_agy_model_flags(effort=BACKGROUND_AGY_EFFORT, allow_low=True)
-                    cmd = [
-                        AGY_EXECUTABLE,
-                        *model_flags,
-                        "--dangerously-skip-permissions",
-                        "--prompt", prompt
-                    ]
-                    async with OBSERVER_AGY_SEMAPHORE:
-                        process = await asyncio.create_subprocess_exec(
-                            *cmd,
-                            cwd=BASE_DIR,
-                            env={**get_agy_env(), "AGY_TOOL_DOMAINS": "none"},
-                            stdin=asyncio.subprocess.DEVNULL,
-                            stdout=asyncio.subprocess.PIPE,
-                            stderr=asyncio.subprocess.PIPE
-                        )
-                        stdout, _ = await asyncio.wait_for(process.communicate(), timeout=60.0)
-                        res_dict = _extract_json_dict(stdout.decode("utf-8", errors="ignore"))
-
-                    for lf in (res_dict.get("long_term_facts") or [])[:2]:
-                        if isinstance(lf, dict) and lf.get("content"):
-                            lf_scene = str(lf.get("source_scene") or "").strip() or default_scene
-                            upsert_permanent_fact(
-                                target_id=str(user_id_str),
-                                content=str(lf.get("content")),
-                                category=str(lf.get("category", "user_fact")),
-                                keywords=str(lf.get("keywords", "")),
-                                fact_key=str(lf.get("fact_key", "")),
-                                source_scene=lf_scene
-                            )
-                            print(f"🏛️ [夜间L3长效沉淀] 用户 {user_id_str} (来源:{lf_scene}): {lf.get('content')}")
-
-                    for me in (res_dict.get("mid_term_events") or [])[:2]:
-                        if isinstance(me, dict) and me.get("text"):
-                            me_scene = str(me.get("source_scene") or "").strip() or default_scene
-                            add_mid_term_memory(
-                                target_id=str(user_id_str),
-                                text=str(me.get("text")),
-                                importance=float(me.get("importance", 0.6) or 0.6),
-                                tags=me.get("tags") or [],
-                                related=me.get("related") or [],
-                                source_scene=me_scene
-                            )
-                            print(f"🫧 [夜间L2中程沉淀] 用户 {user_id_str} (来源:{me_scene}): {me.get('text')}")
-                except Exception as e:
-                    print(f"⚠️ 夜间提炼用户 {user_id_str} 记忆异常: {e}")
+                by_group = defaultdict(list)
+                for row in public:
+                    by_group[row["chat_id"]].append(row)
+                batches = [(rows, True) for rows in by_group.values()]
+                for batch, is_public in [*batches, (local, False)]:
+                    if batch:
+                        try:
+                            await _summarize_daily_batch(str(user_id_str), yesterday_str, batch, is_public)
+                        except Exception as exc:
+                            print(f"⚠️ 夜间提炼用户 {user_id_str} 记忆异常: {type(exc).__name__}")
 
             # 3. 潜水学习与群文化偷师 (Group Cultural Assimilation)：从昨日全群热聊中提炼本群专属黑话/名场面梗
             from config import get_allowed_groups
@@ -263,21 +334,24 @@ async def daily_memory_summarization_worker():
                 ).fetchall()
                 conn.close()
 
-                if len(g_rows) < 15:
+                if not g_rows:
                     continue
 
-                g_log_lines = [f"[{r['time_str']}] {r['sender_name']}: {r['raw_text']}" for r in g_rows[-100:]]
+                g_log_lines = [f"[{r['time_str']}] {r['sender_name']}: {public_chat_excerpt(str(r['raw_text'] or ''))}"
+                               for r in g_rows[-100:]]
                 g_log_text = "\n".join(g_log_lines)
 
                 group_meme_prompt = (
                     f"你是{AGENT_FULL_NAME}（{AGENT_NAME}）的群聊观察笔记。请阅读昨天 ({yesterday_str}) QQ群({group_id_str})的群友聊天记录，\n"
-                    f"提炼出 1~2 条最有趣、最值得{AGENT_NAME}记住的【本群内部梗 / 高频好玩口癖 / 群友名场面】。\n"
+                    f"用 group_summaries 返回至多一段当天公开讨论的摘要，平淡无事可留空。"
+                    f"另提炼出 1~2 条最值得{AGENT_NAME}记住的【本群内部梗 / 高频好玩口癖 / 群友名场面】。\n"
                     "【安全与质量铁律】：\n"
                     "1. 宁缺毋滥！如果昨天只是普通平淡问答、没有形成有趣的群梗或高频口癖，请直接返回空列表 `[]`。\n"
                     "2. 严格过滤不文明用语、恶意攻击与广告引流词汇，只吸收健康幽默、能拉近群友距离的互动梗。\n"
                     "3. 严禁调用任何工具，严格只输出如下 JSON：\n"
                     "```json\n"
                     "{\n"
+                    "  \"group_summaries\": [\"概括主要话题及进展，不抄原话\"],\n"
                     "  \"group_memes\": [\n"
                     "    {\n"
                     "      \"fact_key\": \"群梗.简短梗名\",\n"
@@ -291,33 +365,22 @@ async def daily_memory_summarization_worker():
                 )
 
                 try:
-                    model_flags, _, _ = build_agy_model_flags(effort=BACKGROUND_AGY_EFFORT, allow_low=True)
-                    cmd = [
-                        AGY_EXECUTABLE,
-                        *model_flags,
-                        "--dangerously-skip-permissions",
-                        "--prompt", group_meme_prompt
-                    ]
-                    async with OBSERVER_AGY_SEMAPHORE:
-                        process = await asyncio.create_subprocess_exec(
-                            *cmd,
-                            cwd=BASE_DIR,
-                            env={**get_agy_env(), "AGY_TOOL_DOMAINS": "none"},
-                            stdin=asyncio.subprocess.DEVNULL,
-                            stdout=asyncio.subprocess.PIPE,
-                            stderr=asyncio.subprocess.PIPE
-                        )
-                        stdout, _ = await asyncio.wait_for(process.communicate(), timeout=60.0)
-                        g_res = _extract_json_dict(stdout.decode("utf-8", errors="ignore"))
+                    g_res = await _daily_extract(group_meme_prompt, _MEME_SCHEMA, (chat_id_key,))
+                    summaries = g_res.get("group_summaries")
+                    if isinstance(summaries, list) and summaries and isinstance(summaries[0], str) and summaries[0].strip():
+                        add_mid_term_memory(chat_id_key, f"{yesterday_str} 群聊摘要：{summaries[0].strip()}",
+                                            tags=["群聊摘要"], source_scene=chat_id_key)
 
-                    for gm in (g_res.get("group_memes") or [])[:2]:
+                    group_memes = (g_res.get("group_memes") or [])[:2] if len(g_rows) >= 15 else []
+                    for gm in group_memes:
                         if isinstance(gm, dict) and gm.get("content"):
                             upsert_permanent_fact(
                                 target_id=chat_id_key,
                                 content=str(gm.get("content")),
                                 category="group_meme",
                                 keywords=str(gm.get("keywords", "")),
-                                fact_key=str(gm.get("fact_key", "群梗.日常"))
+                                fact_key=str(gm.get("fact_key", "群梗.日常")),
+                                source_scene=chat_id_key
                             )
                             print(f"🎭 [夜间群文化偷师] 群 {group_id_str} ({gm.get('fact_key')}): {gm.get('content')}")
                 except Exception as e:

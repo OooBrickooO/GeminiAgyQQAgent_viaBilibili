@@ -730,12 +730,14 @@ if FEATURE_SANDBOX and is_domain_enabled("sandbox"):
         visibility: str | None = None, author_name: str = "", artifact_id: str = "",
         save_script: bool = False, pinned: bool = False, send_to_chat: bool = False,
     ) -> str:
-        """弥酱的离线创意工坊。status 看状态，list_artifacts 列作品。
+        """弥酱的创意工坊。status 看状态，list_artifacts 列作品。
         create_card 用 title/caption/text、template（card/comparison/chart/meme）
         和 theme（neon_dark/pastel_pink/cyber_cyan/warm_cream）作图。
         对比图传 items 的 label/score，图表传 labels/values 和 chart_type（bar/line/pie）。
         send_to_chat=true 在当前 QQ 会话发图，send_artifact 用 artifact_id 重发。
         主人私聊、桌宠可 run_python（code，可选 save_script）和 create_web_toy（title/html_content）。
+        generate_web_toy 按需生成网页玩具，可用 theme 选配色、title/caption 命名。
+        系统公开创作优先云端；私聊、桌宠、master_only 或自定义 text 创作要求使用本地 agy。
         pin_to_room、delete_artifact 由主人按 artifact_id 管理。作品可见性为 public 或 master_only。
         """
         return await sandbox_studio_impl(

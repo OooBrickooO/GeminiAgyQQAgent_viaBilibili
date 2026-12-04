@@ -124,7 +124,7 @@ async def sandbox_studio_impl(
 
     action = action.strip().lower()
     inspect = action in ("status", "list_artifacts")
-    owner_actions = ("run_python", "create_web_toy", "pin_to_room", "delete_artifact")
+    owner_actions = ("run_python", "create_web_toy", "generate_web_toy", "pin_to_room", "delete_artifact")
     if not inspect and action not in ("create_card", "send_artifact", *owner_actions):
         return "错误：未知的工坊操作。"
     uid = os.environ.get("AGY_CALLER_ID", "").strip()
@@ -177,6 +177,15 @@ async def sandbox_studio_impl(
         elif action == "create_web_toy":
             result = studio.create_studio_web_toy(title, html_content, caption=caption,
                                                   visibility=scope, author_uid=uid)
+        elif action == "generate_web_toy":
+            from workers.sandbox_showcase_worker import generate_showcase_web_toy
+
+            result = await generate_showcase_web_toy(
+                title=title, caption=caption, text=text, theme=theme, visibility=scope, author_uid=uid,
+                privacy_ctx={"source_scene": "sandbox_showcase", "sender_id": uid,
+                             "chat_id": f"{channel}_{target}" if target else "",
+                             "contains_master_private": channel in ("private", "deskpet")},
+            )
         elif action == "pin_to_room":
             result = studio.pin_artifact_to_room(artifact_id, pinned=pinned, visibility=visibility,
                                                  author_uid=uid)

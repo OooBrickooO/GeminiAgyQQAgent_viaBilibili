@@ -5,7 +5,6 @@ from html import unescape
 from html.parser import HTMLParser
 import io
 import json
-import os
 from pathlib import Path
 import re
 import stat
@@ -18,7 +17,7 @@ from uuid import uuid4
 
 import config
 from social import sandbox_room as room
-from social.sandbox_storage import save_json, state_lock
+from social.sandbox_storage import save_bytes, save_json, state_lock
 from social.sandbox_studio_runtime import (
     PARTITIONS, BwrapSandboxRuntime, RestrictedSubprocessRuntime, SandboxRuntime,
     _check_links, probe_studio_runtime as _probe, select_studio_runtime, workspace_path,
@@ -74,6 +73,8 @@ def _read():
         with open(config.SANDBOX_STUDIO_INDEX_FILE, encoding="utf-8") as f:
             raw = json.load(f)
         state["settings"] = _settings(raw["settings"])
+        if isinstance(raw.get("last_daily_toy"), str):
+            state["last_daily_toy"] = raw["last_daily_toy"]
         state["stats"] = {key: int(room._number(raw["stats"][key], 0, float("inf"), integer=True))
                           for key in state["stats"]}
         state["guest_usage"] = {
@@ -86,6 +87,8 @@ def _read():
             if not _ID.fullmatch(aid) or row["rel_path"] != _rel_path(kind, aid):
                 raise ValueError("作品路径无效")
             record = {k: row[k] for k in _FIELDS}
+            if "tags" in row:
+                record["tags"] = _toy_tags(row["tags"])
             record["mime_type"] = _FORMATS[kind][2]
             for key, limit in (("title", 160), ("caption", 500), ("author_name", 64),
                                ("author_uid", 64), ("author_role", 32), ("template", 32)):
@@ -169,7 +172,10 @@ def _sensitive(text):
 
 
 def _record(row):
-    return {key: row[key] for key in _FIELDS}
+    record = {key: row[key] for key in _FIELDS}
+    if "tags" in row:
+        record["tags"] = list(row["tags"])
+    return record
 
 
 def probe_studio_runtime():
@@ -190,6 +196,8 @@ def export_public_studio_snapshot():
         for item in state["artifacts"]:
             if item["visibility"] == "public" and item["kind"] != "script":
                 row = {k: item[k] for k in _FIELDS if k not in ("author_uid", "rel_path")}
+                if "tags" in item:
+                    row["tags"] = list(item["tags"])
                 row["author_name"] = re.sub(r"(?<!\d)[0-9]{5,20}(?!\d)", "访客", row["author_name"])
                 rows.append(row)
     return {"artifacts": rows}
@@ -298,21 +306,80 @@ class _ToyParser(HTMLParser):
                 raise ValueError("网页资源必须内联")
 
 
-def _toy(html, cap):
+class _GeneratedToyParser(_ToyParser):
+    """生成协议要求显式闭合标签，旧的手写 HTML 片段仍按原规则接收。"""
+    _void = set("area base br col embed hr img input link meta param source track wbr".split())
+
+    def __init__(self):
+        super().__init__()
+        self.stack = []
+
+    @staticmethod
+    def _check_css(css):
+        if re.search(r"@import\b|url\((?!\s*['\"]?(?:#|data:image/(?:png|gif|jpeg|webp);base64,))", css, re.I):
+            raise ValueError("生成作品的样式含外部资源")
+
+    def handle_starttag(self, tag, attrs):
+        super().handle_starttag(tag, attrs)
+        for key, value in attrs:
+            if key == "style":
+                self._check_css(value or "")
+        if tag not in self._void:
+            self.stack.append(tag)
+
+    def handle_startendtag(self, tag, attrs):
+        self.handle_starttag(tag, attrs)
+        if tag not in self._void:
+            self.handle_endtag(tag)
+
+    def handle_endtag(self, tag):
+        if not self.stack or self.stack.pop() != tag:
+            raise ValueError("生成作品的 HTML 标签不配对")
+
+    def handle_data(self, data):
+        if self.stack and self.stack[-1] == "style":
+            self._check_css(data)
+
+    def close(self):
+        super().close()
+        if self.stack:
+            raise ValueError("生成作品的 HTML 标签未闭合")
+
+
+def _toy(html, cap, *, generated=False):
     if not isinstance(html, str) or not html.strip() or len(html) > cap or "\x00" in html:
         raise ValueError("网页为空、过大或包含空字符")
     data = html.encode("utf-8")
     normalized = unicodedata.normalize("NFKC", unescape(html))
     if len(data) > cap or _UNSAFE_JS.search(normalized) or _REMOTE.search(normalized):
         raise ValueError("网页过大或含外部资源、网络或越界访问")
-    parser = _ToyParser()
+    parser = _GeneratedToyParser() if generated else _ToyParser()
     parser.feed(html)
     parser.close()
     return data
 
 
-def _publish(outputs, fields, template=""):
+def _today():
+    return datetime.now(room._BEIJING).date().isoformat()
+
+
+def showcase_generation_limit(*, daily=False):
+    """生成前检查工坊容量。每日限额在发布事务内再检查一次。"""
+    state = _read()
+    if not _enabled(state) or len(state["artifacts"]) >= state["settings"]["studio_max_artifacts"]:
+        return 0
+    if daily and state.get("last_daily_toy") == _today():
+        return 0
+    return state["settings"]["studio_max_output_bytes"]
+
+
+def _publish(outputs, fields, template="", *, daily=False):
     with _transaction() as state:
+        if daily:
+            today = _today()
+            if state.get("last_daily_toy") == today:
+                raise ValueError("今天已自动创作过作品")
+            state["last_daily_toy"] = today
         settings = state["settings"]
         if len(state["artifacts"]) + len(outputs) > settings["studio_max_artifacts"]:
             raise ValueError("作品柜空间不足")
@@ -326,11 +393,10 @@ def _publish(outputs, fields, template=""):
                 aid = uuid4().hex
                 rel_path = _rel_path(kind, aid)
                 path = _path(rel_path)
-                with path.open("xb") as f:
-                    files.append(path)
-                    f.write(data)
-                    f.flush()
-                    os.fsync(f.fileno())
+                if path.exists():
+                    raise FileExistsError("作品编号已存在")
+                save_bytes(path, data)
+                files.append(path)
                 row = {**fields, "id": aid, "kind": kind, "rel_path": rel_path, "mime_type": _FORMATS[kind][2],
                        "size_bytes": len(data), "pinned_to_room": False, "template": template,
                        "created_at": time.time(), "content_sensitive": fields["content_sensitive"] or sensitive}
@@ -375,11 +441,39 @@ def render_studio_card(title="", caption="", *, template="card", theme="neon_dar
     return _publish([("artwork", data, False)], fields, template)[0]
 
 
-def create_studio_web_toy(title, html_content, caption="", visibility="public", *, author_uid=None, author_name=""):
+def _toy_tags(tags):
+    if not isinstance(tags, list) or len(tags) > 8:
+        raise ValueError("作品标签最多八个")
+    return [room._text(tag, 32, True) for tag in tags]
+
+
+def validate_generated_web_toy(draft, cap, *, public):
+    """云端和本地生成结果使用相同的大小、内容及展示策略。"""
+    if not isinstance(draft, dict) or draft.keys() != {"title", "summary", "kind", "html_code", "tags"}:
+        raise ValueError("作品 JSON 字段不完整")
+    if draft["kind"] != "web_toy":
+        raise ValueError("作品类型无效")
+    title = room._text(draft["title"], 160, True)
+    caption = room._text(draft["summary"], 500, True)
+    tags = _toy_tags(draft["tags"])
+    html = draft["html_code"]
+    _toy(html, cap, generated=True)
+    if not re.fullmatch(r"\s*<!doctype\s+html\s*>\s*<html\b[^>]*>.*</html\s*>\s*", html, re.I | re.S):
+        raise ValueError("请返回完整的 HTML5 文档")
+    if public and any(_sensitive(value) for value in (title, caption, *tags, html)):
+        raise ValueError("作品未通过公开内容检查")
+    return dict(title=title, caption=caption, html_content=html, tags=tags)
+
+
+def create_studio_web_toy(title, html_content, caption="", visibility="public", *, author_uid=None, author_name="",
+                          tags=None, daily=False):
+    labels = None if tags is None else _toy_tags(tags)
     settings, fields, _ = _reserve(author_uid, author_name, title, caption, visibility,
-                                   sensitive=False, owner=True)
+                                   sensitive=bool(labels and any(map(_sensitive, labels))), owner=True)
+    if labels is not None:
+        fields["tags"] = labels
     data = _toy(html_content, settings["studio_max_output_bytes"])
-    return _publish([("web_toy", data, _sensitive(html_content))], fields)[0]
+    return _publish([("web_toy", data, _sensitive(html_content))], fields, daily=daily)[0]
 
 
 def _outputs(run, settings):

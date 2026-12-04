@@ -24,6 +24,7 @@ import time
 import math
 from config import MOOD_STATE_FILE, MASTER_QQ
 from social.mood_lexicon import (
+    adjust_mood_deltas,
     DIM_ORDER,
     quantize_single_tier,
     lookup_mood_lexicon,
@@ -331,7 +332,8 @@ def apply_mood_update(
     mood_delta: float,
     dim_deltas: dict,
     reason: str,
-    source_scene: str
+    source_scene: str,
+    semantic_signal: dict | None = None,
 ) -> dict:
     """
     由慢车道观察者调用：先按当前时间结算两段式衰减，再应用四把防通胀物理锁并持久化。
@@ -344,6 +346,8 @@ def apply_mood_update(
     view, _ = get_decayed_mood_state()
     now = time.time()
 
+    if semantic_signal and source_scene.startswith("group_"):
+        mood_delta, dim_deltas = adjust_mood_deltas(mood_delta, dim_deltas, semantic_signal)
     clamped_delta = max(-20.0, min(20.0, float(mood_delta or 0.0)))
     mood_step = round((clamped_delta / 1.25) * MOOD_GAIN_EFFICIENCY, 1)
     new_mood = max(0.0, min(100.0, round(view["mood"] + mood_step, 1)))

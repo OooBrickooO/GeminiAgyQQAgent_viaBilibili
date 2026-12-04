@@ -657,6 +657,38 @@ def quantize_macro_mood_bucket(mood: float) -> int:
     return min(9, max(0, idx))
 
 
+def adjust_mood_deltas(mood_delta: float, dims: dict, semantic_signal: dict | None = None) -> tuple:
+    """仅校正本条发言的情绪冲量；沿用原有衰减、维度上限和最终查词规则。"""
+    if not semantic_signal:
+        return mood_delta, dims
+    tone = semantic_signal["user_tone"]
+    sarcastic = semantic_signal["is_sarcasm"]
+    if tone == "neutral" and not sarcastic:
+        return mood_delta, dims
+    strength = semantic_signal["tone_intensity"]
+    adjusted = dict(dims)
+    if sarcastic or tone == "harsh":
+        for key in ("happy", "sweet", "proud"):
+            adjusted[key] = min(0, adjusted.get(key, 0))
+        adjusted["sulky"] = max(adjusted.get("sulky", 0), 2 * strength)
+        return -max(abs(mood_delta), strength), adjusted
+    if tone == "anxious":
+        adjusted["worry"] = max(adjusted.get("worry", 0), 2 * strength)
+        return min(mood_delta, 0), adjusted
+    dim = "sweet" if tone == "warm" else "happy"
+    adjusted[dim] = max(adjusted.get(dim, 0), 2 * strength)
+    return max(mood_delta, strength), adjusted
+
+
+def describe_group_tone(semantic_signal: dict | None) -> str:
+    if not semantic_signal:
+        return ""
+    tones = {"warm": "亲切", "harsh": "尖锐", "playful": "打趣", "anxious": "焦虑", "neutral": "平静"}
+    tone = tones[semantic_signal["user_tone"]]
+    sarcasm = "，有反讽" if semantic_signal["is_sarcasm"] else ""
+    return f"{tone}{sarcasm}，强度 {semantic_signal['tone_intensity']:.1f}/5"
+
+
 def lookup_mood_lexicon(mood: float, dims: dict) -> str:
     """
     纯静态 O(1) 查表入口，100% 覆盖 0 / 1 / 2 / 3+ 维激活场景：

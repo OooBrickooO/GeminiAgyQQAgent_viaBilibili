@@ -15,6 +15,7 @@ attention/pressure.py — Layer 2 社交熵话题压力模型、余温阶梯维�
 3. 图片好奇心加压调整为原先的 60% (+0.24)。
 """
 import time
+import random
 from collections import defaultdict, deque
 from config import PRESSURE_CFG
 from attention.relation import get_user_affection_weight
@@ -201,6 +202,18 @@ def get_group_pressure_snapshot(group_id_str: str) -> tuple[float, float, int]:
     gid_str = str(group_id_str)
     sync_afterglow_decay(gid_str)
     return GROUP_PRESSURE.get(gid_str, 0.0), get_group_threshold(gid_str), COMBO_COUNT.get(gid_str, 0)
+
+
+def should_trigger_pressure(pressure: float, threshold: float, semantic_signal: dict | None = None) -> bool:
+    """普通群聊插话分支专用。只调整本条消息的出场机会，不改累计压力和冷却。"""
+    if not semantic_signal or pressure < 0.65 * threshold:
+        return pressure >= threshold
+    chance = semantic_signal["should_chime_in"]
+    if chance <= 0.2:
+        return False
+    if pressure < threshold:
+        chance *= pressure / threshold
+    return random.random() < chance
 
 
 def update_message_pressure(group_id_str: str, sender_id_str: str, raw_message: str) -> tuple:

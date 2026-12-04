@@ -21,11 +21,13 @@ def state_lock(path, thread_lock):
         yield
 
 
-def save_json(path, state):
+@contextmanager
+def _atomic_writer(path, mode, **options):
+    """先在同目录完整写入，再原子替换目标。"""
     fd, tmp = tempfile.mkstemp(dir=os.path.dirname(path), prefix=".sandbox-", suffix=".tmp")
     try:
-        with os.fdopen(fd, "w", encoding="utf-8") as handle:
-            json.dump(state, handle, ensure_ascii=False, allow_nan=False, separators=(",", ":"))
+        with os.fdopen(fd, mode, **options) as handle:
+            yield handle
             handle.flush()
             os.fsync(handle.fileno())
         deadline = time.monotonic() + 2
@@ -40,3 +42,13 @@ def save_json(path, state):
     finally:
         if os.path.exists(tmp):
             os.unlink(tmp)
+
+
+def save_json(path, state):
+    with _atomic_writer(path, "w", encoding="utf-8") as handle:
+        json.dump(state, handle, ensure_ascii=False, allow_nan=False, separators=(",", ":"))
+
+
+def save_bytes(path, data):
+    with _atomic_writer(path, "wb") as handle:
+        handle.write(data)

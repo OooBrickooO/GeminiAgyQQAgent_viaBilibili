@@ -8,9 +8,9 @@ tools/meme_tools.py — 表情包系统 MCP 业务实现
 - list_memes_impl: 查看已收藏表情包列表
 """
 import os
-import json
 import base64
-from config import AGENT_NAME, BOT_QQ, MASTER_QQ, MEMES_DIR, MEMES_FILE, log_mcp_tool, safe_log
+from social import vector_store as vectors
+from config import AGENT_NAME, BOT_QQ, MASTER_QQ, MEMES_DIR, log_mcp_tool, safe_log
 from core.napcat_client import send_group_msg_raw, send_private_msg_raw
 from social.image_vault import (
     resolve_and_download_image, load_image_vault, IMAGE_VAULT,
@@ -20,7 +20,7 @@ from core.state_manager import record_bot_spoke_persistent
 from social.long_term_memory import record_chat_archive
 from social.memes import (
     save_meme_record, find_meme_by_keyword, list_all_memes,
-    delete_meme_record, find_meme_by_md5
+    delete_meme_record, find_meme_by_md5, index_meme_images, search_meme_images, increment_meme_use_count
 )
 from tools.message_tools import is_cross_channel_authorized
 
@@ -31,6 +31,9 @@ async def forward_image_to_master_impl(img_id: str, thoughts: str) -> str:
     try:
         clean_id = img_id.replace("[图片#", "").replace("]", "").replace("#", "").strip()
         load_image_vault()
+        canonical = IMAGE_VAULT.get(clean_id, {}).get("duplicate_of")
+        if canonical in IMAGE_VAULT:
+            clean_id = canonical
 
         # 状态守卫：同一张图已经转发过 / 已收藏，不再重复打扰主人
         cur_status = get_image_status(clean_id)
@@ -84,9 +87,12 @@ async def save_meme_impl(img_id: str, tag: str, description: str) -> str:
     try:
         clean_id = img_id.replace("[图片#", "").replace("]", "").replace("#", "").strip()
         load_image_vault()
+        img_sender = str(IMAGE_VAULT.get(clean_id, {}).get("sender_id", "")).strip()
+        canonical = IMAGE_VAULT.get(clean_id, {}).get("duplicate_of")
+        if canonical in IMAGE_VAULT:
+            clean_id = canonical
         env_caller = os.environ.get("AGY_CALLER_ID", "").strip()
         info = IMAGE_VAULT.get(clean_id, {})
-        img_sender = str(info.get("sender_id", "")).strip()
 
         if get_image_status(clean_id) == "saved":
             return f"无需重复收录：图片 #{clean_id} 已经收藏进表情包仓库了。"
@@ -106,8 +112,11 @@ async def save_meme_impl(img_id: str, tag: str, description: str) -> str:
         if not local_path or not os.path.exists(local_path):
             return f"收录失败：无法找到图片 {img_id}。"
 
-        new_record = save_meme_record(local_path, tag, description)
+        scene = info.get("source_scene") or "local_only"
+        new_record = save_meme_record(local_path, tag, description, source_scene=scene)
         mark_image_status(clean_id, "saved", file_md5(local_path))
+        if new_record.get("source_scene") and vectors.public_context(new_record["source_scene"]):
+            await index_meme_images([new_record])
         all_memes = list_all_memes()
         if new_record.get("_duplicate"):
             return (
@@ -150,10 +159,13 @@ async def send_meme_impl(
     log_mcp_tool("send_meme", f"发送表情包: '{tag_or_desc}' -> 群:{group_id}/私聊:{user_id}")
     try:
         memes = list_all_memes()
-        if not memes:
-            return "发送失败：表情包仓库为空，还没有收藏任何表情包呢。"
-
-        target_meme = find_meme_by_keyword(tag_or_desc)
+        target_meme = find_meme_by_keyword(tag_or_desc, random_fallback=False)
+        if not target_meme and tag_or_desc:
+            hits = await search_meme_images(tag_or_desc, vectors.locked_scene())
+            if hits:
+                target_meme = hits[0][0]
+        if not target_meme and memes:
+            target_meme = find_meme_by_keyword()
         if not target_meme:
             return "发送失败：未找到合适的表情包。"
 
@@ -176,15 +188,11 @@ async def send_meme_impl(
             return "发送失败：必须指定 group_id 或 user_id。"
 
         # 更新使用计数
-        for m in memes:
-            if m.get("id") == target_meme.get("id"):
-                m["use_count"] = m.get("use_count", 0) + 1
-                break
-        try:
-            with open(MEMES_FILE, "w", encoding="utf-8") as f:
-                json.dump(memes, f, ensure_ascii=False, indent=2)
-        except Exception:
-            pass
+        if any(m.get("id") == target_meme["id"] for m in memes):
+            try:
+                increment_meme_use_count(target_meme)
+            except OSError:
+                safe_log("表情包已发送，本次使用次数未写入")
 
         return f"已成功发送表情包: 【{target_meme.get('tag')}】 ({target_meme.get('description')})"
     except Exception as e:

@@ -1,5 +1,7 @@
 mcp
 httpx
+google-genai>=2.0.0
+numpy
 websockets
 bilibili-api-python
 qrcode[pil]

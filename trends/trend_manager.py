@@ -5,15 +5,56 @@ trends/trend_manager.py — 时事热点晨起缓存与热梗动态嗅探服务
 1. 【晨起热搜缓存】：早晨唤醒或启动时拉取今日热搜榜并持久化至 today_hot_trends.json，当天有效复用，杜绝重复请求；
 2. 【动态热梗嗅探】：群友聊到新梗或突发时事时，动态组合“百度百科精炼摘要 + B站前排热点视频探讨”，秒懂热梗来龙去脉。
 """
+import asyncio
+from contextlib import asynccontextmanager
+import errno
+import hashlib
 import os
 import json
 import re
 import datetime
+from pathlib import Path
+import unicodedata
 import httpx
 from typing import List, Dict, Optional
 from config import AGENT_NAME, SHARED_TRENDS_FILE
+from core import free_api_gateway
+from social.sandbox_storage import save_json
 
 HOT_TRENDS_FILE = SHARED_TRENDS_FILE
+MEME_CACHE_DIR = Path(SHARED_TRENDS_FILE).parent / "data" / "trend_cache"
+
+
+@asynccontextmanager
+async def _meme_cache_slot(keyword):
+    """不同词可并行；两个 Agent 同时查同一个词时，后到者等候并复用落盘结果。"""
+    digest = hashlib.sha256(keyword.casefold().encode("utf-8")).hexdigest()
+    path = MEME_CACHE_DIR / (digest + ".json")
+    handle = None
+    try:
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            handle = path.with_suffix(".lock").open("a+b")
+            while True:
+                try:
+                    if os.name == "nt":
+                        import msvcrt
+                        handle.seek(0)
+                        msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+                    else:
+                        import fcntl
+                        fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    break
+                except OSError as exc:
+                    if exc.errno not in (errno.EAGAIN, errno.EACCES):
+                        raise
+                    await asyncio.sleep(0.1)
+        except OSError:
+            path = None
+        yield path
+    finally:
+        if handle is not None:
+            handle.close()
 
 
 class TrendManager:
@@ -95,23 +136,48 @@ class TrendManager:
 
     @classmethod
     async def search_live_meme(cls, keyword: str) -> str:
-        """
-        动态追查网络新梗或突发时事：
-        1. 尝试查询权威百科精炼定义；
-        2. 抓取 B站 社区前排热门视频讨论与简介；
-        3. 聚合为 150 字以内的精炼核心梗点。
-        """
-        clean_kw = keyword.strip()
+        """查询公开热梗，按北京时间复用当天已经查到的情报。"""
+        clean_kw = " ".join(unicodedata.normalize("NFKC", keyword).split())
         if not clean_kw:
             return "请输入要查询的梗或时事关键词喵。"
 
+        kind = os.environ.get("QQ_LOCKED_TARGET_TYPE", "").strip()
+        target = os.environ.get("QQ_LOCKED_TARGET_ID", "").strip()
+        if not free_api_gateway.is_cloud_free_tier_allowed(
+                chat_id=f"{kind}_{target}" if kind else "", source_scene="public_trend"):
+            return await cls._lookup_meme(clean_kw, ground=False)
+
+        async with _meme_cache_slot(clean_kw) as path:
+            today = cls._get_today_str()
+            if path:
+                try:
+                    cached = json.loads(path.read_text(encoding="utf-8"))
+                    if (isinstance(cached, dict) and cached.get("date") == today
+                            and isinstance(cached.get("result"), str) and cached["result"]):
+                        return cached["result"]
+                except (OSError, ValueError):
+                    pass
+            result = await cls._lookup_meme(clean_kw, ground=True)
+            if path and result:
+                try:
+                    save_json(path, {"date": today, "result": result})
+                except OSError:
+                    pass
+        return result or cls._no_meme(clean_kw)
+
+    @staticmethod
+    def _no_meme(clean_kw):
+        return f"弥酱在全网搜了一圈，暂时没有找到关于【{clean_kw}】的特别热搜信息喵，可能是一个很小众的圈内梗？"
+
+    @classmethod
+    async def _lookup_meme(cls, clean_kw, *, ground):
         summary_parts = []
 
         # 1. 尝试百科核心定义
         try:
-            baike_url = f"https://baike.baidu.com/api/openapi/BaikeLemmaCardApi?scope=103&format=json&appid=379020&bk_key={clean_kw}"
+            baike_url = "https://baike.baidu.com/api/openapi/BaikeLemmaCardApi"
             async with httpx.AsyncClient(timeout=4.0, headers={"User-Agent": "Mozilla/5.0"}) as client:
-                b_resp = await client.get(baike_url)
+                b_resp = await client.get(baike_url, params={"scope": 103, "format": "json", "appid": 379020, "bk_key": clean_kw})
                 if b_resp.status_code == 200:
                     b_data = b_resp.json()
                     abstract = b_data.get("abstract", "").strip()
@@ -124,9 +190,9 @@ class TrendManager:
 
         # 2. 抓取 B站 社区实时视频/热梗讨论
         try:
-            bili_search_url = f"https://api.bilibili.com/x/web-interface/wbi/search/type?keyword={clean_kw}&search_type=video&page=1"
+            bili_search_url = "https://api.bilibili.com/x/web-interface/wbi/search/type"
             async with httpx.AsyncClient(timeout=5.0, headers=cls.HEADERS) as client:
-                s_resp = await client.get(bili_search_url)
+                s_resp = await client.get(bili_search_url, params={"keyword": clean_kw, "search_type": "video", "page": 1})
                 if s_resp.status_code == 200:
                     items = s_resp.json().get("data", {}).get("result", [])
                     discussions = []
@@ -142,7 +208,16 @@ class TrendManager:
         except Exception as e:
             print(f"[TrendManager] 搜索 B站 热梗出错: {e}")
 
+        if ground:
+            try:
+                found = await free_api_gateway.search_grounded_text(
+                    f"请用 Google 搜索核实这个公开热梗的出处和含义，用不超过120个汉字回答。"
+                    f"找不到可靠出处时请说明。关键词：{clean_kw}")
+                if found.get("ok") and (origin := (found.get("text") or "").strip()):
+                    summary_parts.append(f"【联网查证】：{origin[:120]}")
+            except Exception:
+                pass
         if not summary_parts:
-            return f"弥酱在全网搜了一圈，暂时没有找到关于【{clean_kw}】的特别热搜信息喵，可能是一个很小众的圈内梗？"
+            return "" if ground else cls._no_meme(clean_kw)
 
         return f"🔍 【关于‘{clean_kw}’的实时情报速递】：\n" + "\n\n".join(summary_parts)

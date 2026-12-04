@@ -10,7 +10,7 @@ workers/qzone_observer.py — 弥酱 QQ 空间自主巡检、语义互动与记�
 2. 分层名单采集：
    - 特别关注 (`social.qzone_special_care`)：主人 + 挚友(`affection >= 850`) + WebUI/弥酱自加名单，每轮必巡；
    - 普通熟人 (`affection >= 200` 且在好友列表)：每轮轮询抽样最多 5 位。
-3. 零 Token 预筛：仅当存在 48 小时内未读的新说说时，才占用 `BILI_AGY_SEMAPHORE` 发起一次批量语义评估。
+3. 零 Token 预筛：仅评估 48 小时内未读的新说说。公开动态优先云端批量看图，受限动态及失败批次留给本地 agy。
 4. 克制社交与记忆隔离：
    - 生病/低落/emo 动态绝不傻傻点赞；
    - 提取出的计划/近况以 `source_scene="qzone_{uid}"` 写入 `pending_thoughts` 或 `mid_term_memory(private_{uid})`，绝不在无关大群当众拆台；
@@ -24,7 +24,10 @@ import uuid
 import random
 import asyncio
 import datetime
+from urllib.parse import urlsplit
 from typing import Dict, List, Any, Tuple
+
+import httpx
 
 from config import (
     AGENT_FULL_NAME,
@@ -37,6 +40,7 @@ from config import (
     get_transcript_path,
 )
 from core.agy_runner import BILI_AGY_SEMAPHORE, execute_agy_inference, get_last_agy_result
+from core.free_api_gateway import generate_text_or_json
 from core.napcat_client import call_onebot_api
 from attention.persona import STATIC_PERSONA
 from attention.user_mute import is_user_muted
@@ -58,6 +62,61 @@ ORDINARY_SAMPLE_LIMIT = 5
 FEED_FRESHNESS_SEC = 48 * 3600
 PRIVATE_CARE_COOLDOWN_SEC = 6 * 3600
 SEEN_TID_MAX_KEEP = 1200
+
+_DECISION_FIELDS = {
+    "uin": "string", "tid": "string", "should_like": "boolean", "should_comment": "boolean",
+    "comment_text": "string", "memory_type": "string", "memory_text": "string",
+    "need_private_care": "boolean", "care_reason": "string",
+}
+QZONE_EVAL_SCHEMA = {"type": "array", "items": {
+    "type": "object", "properties": {key: {"type": kind} for key, kind in _DECISION_FIELDS.items()},
+    "required": list(_DECISION_FIELDS),
+}}
+
+
+def _valid_public_decisions(data, items) -> bool:
+    if not isinstance(data, list) or len(data) != len(items):
+        return False
+    for decision in data:
+        if not isinstance(decision, dict):
+            return False
+        for key, kind in _DECISION_FIELDS.items():
+            if not isinstance(decision.get(key), bool if kind == "boolean" else str):
+                return False
+    return {(d["uin"], d["tid"]) for d in data} == {(item["uin"], item["tid"]) for item in items}
+
+
+async def _public_feed_images(items: list[dict]) -> tuple[list, list[str]]:
+    """只在本地从 QQ 图床取图，签名 URL 不交给模型。每轮最多四张，每张最多 3 MiB。"""
+    images, labels = [], []
+    references = [(item["tid"], url) for item in items for url in item["image_urls"]][:4]
+    if not references:
+        return images, labels
+    async with httpx.AsyncClient(timeout=5.0, trust_env=False) as client:
+        for tid, url in references:
+            try:
+                parts = urlsplit("https:" + url if url.startswith("//") else url)
+                if (parts.scheme not in {"https", "http"} or parts.username or parts.password
+                        or parts.port not in (None, 443, 80) or not (parts.hostname or "").endswith(
+                            (".qpic.cn", ".qq.com", ".gtimg.cn", ".gtimg.com", ".qlogo.cn"))):
+                    continue
+                https_url = parts._replace(scheme="https", netloc=parts.hostname).geturl()
+                async with client.stream("GET", https_url) as response:
+                    response.raise_for_status()
+                    mime = response.headers.get("content-type", "").partition(";")[0].strip().lower()
+                    if mime not in {"image/jpeg", "image/png", "image/webp"}:
+                        continue
+                    data = bytearray()
+                    async for chunk in response.aiter_bytes(chunk_size=65536):
+                        data.extend(chunk)
+                        if len(data) > 3 * 1024 * 1024:
+                            break
+                    if 0 < len(data) <= 3 * 1024 * 1024:
+                        images.append((bytes(data), mime))
+                        labels.append(f"图{len(images)} 对应说说 tid={tid}")
+            except (httpx.HTTPError, ValueError):
+                continue
+    return images, labels
 
 
 def is_qzone_quiet_hours(now_utc8: datetime.datetime) -> bool:
@@ -402,7 +461,13 @@ async def run_qzone_patrol_once(
             continue
 
         fresh_feeds = filter_unseen_fresh_feeds(res.get("feeds", []), seen_tids, now_ts)
-        for f in fresh_feeds[:3]:
+        new_feeds = fresh_feeds[:3]
+        if any(f.get("visibility_unknown") for f in new_feeds):
+            anonymous = await fetch_user_qzone_feeds(uin, count=6, anonymous=True)
+            public = {f["tid"]: f for f in anonymous.get("feeds", []) if f.get("is_public") is True}
+            # 使用匿名响应中的实际正文及图片，登录态特供的字段不能随 tid 一并放行。
+            new_feeds = [public.get(f["tid"], f) if f.get("visibility_unknown") else f for f in new_feeds]
+        for f in new_feeds:
             tid = str(f.get("tid", "")).strip()
             item = {
                 "uin": uin,
@@ -414,6 +479,9 @@ async def run_qzone_patrol_once(
                 "content": f.get("content", ""),
                 "has_images": bool(f.get("has_images", False)),
                 "image_count": int(f.get("image_count", 0) or 0),
+                "image_urls": f.get("image_urls", []),
+                "public_nickname": f.get("nickname", ""),
+                "is_public": f.get("is_public") is True,
                 "like_count": int(f.get("like_count", 0) or 0),
             }
             collected_items.append(item)
@@ -477,18 +545,76 @@ async def run_qzone_patrol_once(
             print(f"🌙 [空间巡检] 本轮[{slot_name}]检查了 {len(targets)} 位好友，暂无未读新说说，0 Token 静默结束。")
         return {"ok": True, "targets_checked": len(targets), "feeds_found": 0, "stats": {"likes": 0, "comments": 0, "memories": 0, "private_care": 0}}
 
-    # 阶段 3: 单次批量语义决策 (BILI_AGY_SEMAPHORE + medium)
+    batch = collected_items[:12]
+    public_items = [item for item in batch if item["is_public"]]
+    decisions = []
+    if public_items:
+        try:
+            images, labels = await _public_feed_images(public_items)
+            prompt = _build_eval_prompt(public_items, cloud=True) + "\n" + "\n".join(labels)
+            reply = await generate_text_or_json(pool="primary_quality", prompt=prompt, images=images,
+                                               json_schema=QZONE_EVAL_SCHEMA, privacy_ctx={"source_scene": "public_qzone"})
+            data = reply.get("json")
+            if reply.get("ok") and _valid_public_decisions(data, public_items):
+                decisions = data
+        except Exception:
+            print("⚠️ [空间巡检] Free Tier 评估不可用，切换本地 agy。")
+    local_items = [item for item in batch if not item["is_public"]] if decisions else batch
+    if local_items:
+        conv_id = str(uuid.uuid5(BOT_NAMESPACE, f"qzone_patrol_{today_str}_{slot_name}_{int(now_ts)}"))
+        local_results = await _local_patrol_decisions(_build_eval_prompt(local_items), conv_id)
+        local_keys = {(i["uin"], i["tid"]) for i in local_items}
+        decisions.extend(d for d in local_results if (str(d.get("uin")), str(d.get("tid"))) in local_keys)
+
+    # 无论本次决策几条，将本批送审的 tid 标记为已阅，防止反复扫同一条说说
+    for it in batch:
+        seen_tids[it["tid"]] = now_ts
+
+    stats = await execute_patrol_decisions(decisions, feed_lookup, state, now_utc8, now_ts)
+
+    if slot_name != "manual":
+        done_list = state.setdefault("completed_slots", {}).setdefault(today_str, [])
+        if slot_name not in done_list:
+            done_list.append(slot_name)
+
+    state["last_patrol_ts"] = now_ts
+    state.setdefault("recent_logs", []).append({
+        "ts": now_ts,
+        "time_str": now_utc8.strftime("%Y-%m-%d %H:%M"),
+        "slot": slot_name,
+        "targets_checked": len(targets),
+        "feeds_found": len(collected_items),
+        **stats,
+        "summary": (
+            f"查看 {len(targets)} 位好友，发现 {len(collected_items)} 条新动态 | "
+            f"赞 {stats['likes']} · 评 {stats['comments']} · 记 {stats['memories']} · 私聊关怀 {stats['private_care']}"
+        ),
+    })
+    save_observer_state(state)
+    print(f"✅ [空间巡检] 本轮[{slot_name}]完成: {state['recent_logs'][-1]['summary']}")
+    return {
+        "ok": True,
+        "targets_checked": len(targets),
+        "feeds_found": len(collected_items),
+        "stats": stats,
+    }
+
+
+def _build_eval_prompt(items: list[dict], cloud: bool = False) -> str:
     feed_blocks = []
-    for idx, it in enumerate(collected_items[:12], 1):
-        role_tag = "【特别关注】" if it["is_special_care"] else f"【熟人(好感{it['affection']})】"
+    for idx, it in enumerate(items, 1):
+        role_tag = "【特别关注】" if it["is_special_care"] else "【熟人】"
+        if not cloud and not it["is_special_care"]:
+            role_tag = f"【熟人(好感{it['affection']})】"
+        nickname = it["public_nickname"] if cloud else it["nickname"]
         pic_tag = f" [附带{it['image_count']}张图]" if it["has_images"] else ""
         feed_blocks.append(
-            f"[{idx}] {role_tag} {it['nickname']}(uin:{it['uin']}) | tid:{it['tid']}{pic_tag} | 赞:{it['like_count']}\n"
+            f"[{idx}] {role_tag} {nickname}(uin:{it['uin']}) | tid:{it['tid']}{pic_tag} | 赞:{it['like_count']}\n"
             f"    正文: {it['content'][:220] or '(纯图片动态)'}"
         )
 
-    eval_prompt = (
-        f"{STATIC_PERSONA}\n\n"
+    return (
+        f"{'' if cloud else STATIC_PERSONA}\n\n"
         f"【情境设定】：你现在打开了自己的 QQ 空间好友动态，刚刷到下面这些朋友近两天发的新说说。请以{AGENT_FULL_NAME}（{AGENT_NAME}）的真实性格做出社交互动与记忆沉淀判断。\n\n"
         "【待阅说说清单】：\n" + "\n".join(feed_blocks) + "\n\n"
         "【输出规范】：请严格输出纯 JSON 数组（严禁使用 markdown 围栏，严禁 // 注释，每条输入对应输出一个对象）：\n"
@@ -511,7 +637,8 @@ async def run_qzone_patrol_once(
         "3. `pending_thought` 用于短期内能挂念/问候的事；`mid_term` 用于长期近况变化；纯晒晚饭或水动态写 `none`。"
     )
 
-    conv_id = str(uuid.uuid5(BOT_NAMESPACE, f"qzone_patrol_{today_str}_{slot_name}_{int(now_ts)}"))
+
+async def _local_patrol_decisions(eval_prompt: str, conv_id: str) -> list[dict]:
     decisions: List[Dict[str, Any]] = []
     try:
         await execute_agy_inference(
@@ -548,38 +675,7 @@ async def run_qzone_patrol_once(
     except Exception as e:
         print(f"⚠️ [qzone_observer] 语义评估推理异常: {e}")
 
-    # 无论本次决策几条，将本批送审的 tid 标记为已阅，防止反复扫同一条说说
-    for it in collected_items[:12]:
-        seen_tids[it["tid"]] = now_ts
-
-    stats = await execute_patrol_decisions(decisions, feed_lookup, state, now_utc8, now_ts)
-
-    if slot_name != "manual":
-        done_list = state.setdefault("completed_slots", {}).setdefault(today_str, [])
-        if slot_name not in done_list:
-            done_list.append(slot_name)
-
-    state["last_patrol_ts"] = now_ts
-    state.setdefault("recent_logs", []).append({
-        "ts": now_ts,
-        "time_str": now_utc8.strftime("%Y-%m-%d %H:%M"),
-        "slot": slot_name,
-        "targets_checked": len(targets),
-        "feeds_found": len(collected_items),
-        **stats,
-        "summary": (
-            f"查看 {len(targets)} 位好友，发现 {len(collected_items)} 条新动态 | "
-            f"赞 {stats['likes']} · 评 {stats['comments']} · 记 {stats['memories']} · 私聊关怀 {stats['private_care']}"
-        ),
-    })
-    save_observer_state(state)
-    print(f"✅ [空间巡检] 本轮[{slot_name}]完成: {state['recent_logs'][-1]['summary']}")
-    return {
-        "ok": True,
-        "targets_checked": len(targets),
-        "feeds_found": len(collected_items),
-        "stats": stats,
-    }
+    return decisions
 
 
 def _pick_due_slot(now_utc8: datetime.datetime, completed_today: List[str], daily_jitter: Dict[str, datetime.datetime]) -> str | None:

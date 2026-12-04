@@ -50,6 +50,7 @@ from core.napcat_client import (
     fetch_group_member_count, set_input_status,
     send_private_msg_raw, send_group_msg_raw, set_friend_add_request
 )
+from core.decision_gates import evaluate_group_message_gates, public_message_text
 from core.quote_resolver import (
     record_message_to_cache, resolve_message_quotes,
     get_message_detail
@@ -62,10 +63,11 @@ from core.agy_runner import (
 )
 from social.image_vault import process_message_images
 from social.affection import add_user_exp, add_user_affection, get_user_profile
+from social.mood_lexicon import describe_group_tone
 from attention.relation import get_user_relation_tag
 from attention.pressure import (
     GROUP_MEMBER_COUNTS, set_group_member_count,
-    update_message_pressure, get_group_pressure_snapshot,
+    update_message_pressure, get_group_pressure_snapshot, should_trigger_pressure,
     get_group_soft_cap_turns, SOFT_CAP_START_TURN, SOFT_CAP_ZERO_TURN,
     trigger_pressure_burst, cap_group_pressure,
     reset_group_pressure, is_in_pressure_cooldown,
@@ -74,6 +76,7 @@ from attention.pressure import (
 from core.sister_chat import (
     evaluate_inbound_sister_private_turn,
     build_sister_turn_guidance,
+    try_sister_text_turn,
 )
 from social.bilibili_master_bridge import (
     handle_master_bili_login, handle_master_bili_logout,
@@ -345,6 +348,17 @@ async def _trigger_ai_impl(
     dynamic_conv_id = sess["conv_id"]
     turn_start_ts = time.time()
 
+    if not is_private and not is_breathe:
+        tone_hints = []
+        for idx, message in enumerate(messages_list, 1):
+            signal = getattr(message, "semantic_signal", None)
+            tone = describe_group_tone(signal)
+            if tone:
+                music = "，点歌意图，可结合前文用 leisure_action 选歌" if signal["need_music"] >= 0.65 else ""
+                tone_hints.append(f"第{idx}条：{tone}{music}")
+        if tone_hints:
+            ephemeral_context = "\n".join(filter(None, (ephemeral_context, "本轮群消息语气：" + "；".join(tone_hints))))
+
     prompt = build_full_ai_prompt(
         chat_id_str=chat_id_str,
         group_id=group_id,
@@ -358,7 +372,7 @@ async def _trigger_ai_impl(
         is_continuation_turn=is_continuation_turn
     )
 
-    from core.intent_router import route_message_domains, route_chat_effort_with_reason
+    from core.intent_router import queued_group_tool_signal, route_message_domains, route_chat_effort_with_reason
     merged_msg_text = "\n".join(messages_list or [combined_message])
 
     def _build_recent_route_context() -> str:
@@ -380,6 +394,7 @@ async def _trigger_ai_impl(
         is_breathe=is_breathe,
         chat_id_str=chat_id_str,
         recent_context_text=recent_route_ctx,
+        semantic_signal=queued_group_tool_signal(messages_list, str(sender_id)) if not is_private and not is_breathe else None,
     )
     soft_turns = get_group_soft_cap_turns(str(group_id)) if (not is_private and group_id) else 0
     # 仅检查本轮最新消息 (merged_msg_text / messages_list) 与 ephemeral_context 是否含图片，
@@ -643,6 +658,18 @@ async def process_debounced_queue(chat_id_str: str, wait_time: float = DEBOUNCE_
                     print(f"🛑 [排他去重] 通道 {chat_id_str} 积压消息均在大模型发信前进入且无新发言，取消重复触发。")
                     return
 
+            # 只送通过姐妹轮次门控的原始纯文字气泡；含工具、引用或其他事件的合包沿用原流程。
+            if is_private and data.get("sister_texts") and len(data["sister_texts"]) == len(data["messages"]):
+                INFLIGHT_TURNS.add(chat_id_str)
+                try:
+                    if await try_sister_text_turn(
+                        str(data["sender_id"]), "\n".join(data["sister_texts"]),
+                        data["ephemeral_context"], source_scene=chat_id_str,
+                    ):
+                        return
+                finally:
+                    INFLIGHT_TURNS.discard(chat_id_str)
+
             # 滚动会话：同一 conv_id 满 4~5 轮后无感轮转为新 conv_id（需在判定 is_cont 之前执行，轮转后自动按首轮全量上下文组装）
             rotate_session_if_due(chat_id_str)
 
@@ -712,13 +739,21 @@ async def enqueue_message(
     no_queue_if_busy: bool = False,
     source_name: str = "",
     source_text: str = "",
+    sister_text: str = "",
+    semantic_signal: dict | None = None,
 ):
     """将消息放入防抖聚合队列（支持思考期急件待补答暂存与打断标记传递；no_queue_if_busy=True 时若已在合成语音/发信则不排队追发第二句）"""
     now = time.time()
-    if FEATURE_PLASTICITY:
+    if FEATURE_PLASTICITY or semantic_signal:
         raw_message = _QueuedChatMessage(raw_message, sender_id, source_name, source_text)
+        raw_message.semantic_signal = semantic_signal
     if chat_id_str in DEBOUNCE_QUEUES:
         q = DEBOUNCE_QUEUES[chat_id_str]
+        if q.get("sister_texts"):
+            if sister_text and not ephemeral_context and sender_id == q.get("sender_id"):
+                q["sister_texts"].append(sister_text)
+            else:
+                q["sister_texts"] = []
         q["messages"].append(raw_message)
         q["last_queued_time"] = now
         q["sender_id"] = sender_id
@@ -815,6 +850,7 @@ async def enqueue_message(
 
         DEBOUNCE_QUEUES[chat_id_str] = {
             "messages": messages_list,
+            "sister_texts": [sister_text] if sister_text and ephemeral_context and len(messages_list) == 1 else [],
             "group_id": group_id,
             "sender_id": sender_id,
             "is_private": is_private,
@@ -1016,8 +1052,8 @@ async def handle_incoming_event(message_str: str):
                     return
 
                 # 【主人专属硬核权限】：手动 @ 强制终止思考与清空队列
+                is_at_bot = f"[CQ:at,qq={BOT_QQ}]" in raw_message or is_calling_this_agent(raw_message)
                 if str(sender_id) == str(MASTER_QQ):
-                    is_at_bot = f"[CQ:at,qq={BOT_QQ}]" in raw_message or is_calling_this_agent(raw_message)
                     stop_keywords = ["停", "别说了", "闭嘴", "终止", "取消", "别回", "打断", "stop", "住手", "别发"]
                     if is_at_bot and any(kw in raw_message.lower() for kw in stop_keywords):
                         print(f"🛑 [主人手动终止] 收到主人的强行中止指令: '{raw_message}'！立即终止当前群的所有任务...")
@@ -1205,6 +1241,19 @@ async def handle_incoming_event(message_str: str):
                     if fast_done:
                         return
 
+                semantic_signal = None
+                near_threshold = current_pressure >= 0.65 * current_threshold
+                if (has_meaningful_content and not is_user_muted(str(sender_id))
+                        and (is_addressed_to_me or game_extra_ctx or is_sister
+                             or (not is_non_human and (near_threshold or chat_id_str in DEBOUNCE_QUEUES)))):
+                    # 只取该群的消息原文。本地补充提示、跨会话引用和身份配置都不进判定输入。
+                    recent = list(RECENT_GROUP_MSGS[group_id_str])[-4:-1]
+                    recent_text = "\n".join(public_message_text(m.get("text") or "") for m in recent)
+                    semantic_signal = await evaluate_group_message_gates(
+                        recent_text, raw_message,
+                        {"name": AGENT_NAME, "chat_id": chat_id_str, "sender_id": str(sender_id)},
+                    )
+
                 if game_extra_ctx:
                     should_enqueue = True
                     is_awake_reply = True
@@ -1221,6 +1270,8 @@ async def handle_incoming_event(message_str: str):
                     sis_enabled = bool(SISTER_INTERACTION_CFG.get("enabled", True))
                     max_sis_turns = max(1, int(SISTER_INTERACTION_CFG.get("max_consecutive_turns", 2)))
                     chime_prob = float(SISTER_INTERACTION_CFG.get("chime_in_prob", 0.18))
+                    if near_threshold and semantic_signal and not is_addressed_to_me:
+                        chime_prob *= semantic_signal["should_chime_in"]
                     sis_cooldown = float(SISTER_INTERACTION_CFG.get("cooldown_sec", 35.0))
                     s_label = sister_info.get("relation_label", "姊妹")
                     s_name = sister_info.get("name", nickname)
@@ -1290,7 +1341,8 @@ async def handle_incoming_event(message_str: str):
                         )
 
                 # 触发条件 2：话题压力突破阈值（白名单 Bot 与姊妹发言均不加压且不触发压力爆发）
-                elif not is_non_human and current_pressure >= current_threshold and has_meaningful_content:
+                elif (not is_non_human and has_meaningful_content
+                      and should_trigger_pressure(current_pressure, current_threshold, semantic_signal)):
                     if is_user_muted(str(sender_id)):
                         pass
                     elif is_channel_busy(chat_id_str):
@@ -1349,7 +1401,7 @@ async def handle_incoming_event(message_str: str):
                         is_private=False, is_awake_reply=is_awake_reply,
                         must_reply=must_reply, ephemeral_context=ephemeral_context,
                         debounce_wait=debounce_wait,
-                        source_name=nickname, source_text=raw_message,
+                        source_name=nickname, source_text=raw_message, semantic_signal=semantic_signal,
                         is_urgent_call=bool(is_addressed_to_me and not is_non_human)
                     )
 
@@ -1443,6 +1495,13 @@ async def handle_incoming_event(message_str: str):
                     s_label = sister_priv_info.get("relation_label", "姊妹")
                     s_name = sister_priv_info.get("name", nickname)
                     formatted_message = f"[🌸{s_label}:{s_name}]({sender_id}) 私聊你说：{display_msg}"
+                    segments = data.get("message", [])
+                    plain_text = raw_message if (
+                        raw_message == display_msg and "[CQ:" not in raw_message
+                        and (isinstance(segments, str) or
+                             (isinstance(segments, list) and all(
+                                 isinstance(seg, dict) and seg.get("type") == "text" for seg in segments)))
+                    ) else ""
 
                     # 关键修复：姐妹同一轮连发多条气泡时，若已在防抖队列或正思考本轮，直接合并入队而不重复扣减轮次！
                     if chat_id_str in DEBOUNCE_QUEUES or is_channel_busy(chat_id_str):
@@ -1451,6 +1510,7 @@ async def handle_incoming_event(message_str: str):
                             is_private=True, is_awake_reply=False,
                             must_reply=False, ephemeral_context=None,
                             source_name=s_name, source_text=raw_message,
+                            sister_text=plain_text,
                             debounce_wait=DIRECT_DEBOUNCE_WAIT
                         )
                         return
@@ -1477,6 +1537,7 @@ async def handle_incoming_event(message_str: str):
                     if FEATURE_BILI:
                         bili_link = detect_bili_link(display_msg)
                         if bili_link:
+                            plain_text = ""
                             prefetched = await prefetch_bili_watch_context(bili_link)
                             sis_ctx += "\n" + (prefetched or f"【B站视频嗅探提示】：对方分享了 B站 视频[{bili_link}]。")
 
@@ -1485,6 +1546,7 @@ async def handle_incoming_event(message_str: str):
                         is_private=True, is_awake_reply=False,
                         must_reply=False, ephemeral_context=sis_ctx,
                         source_name=s_name, source_text=raw_message,
+                        sister_text=plain_text,
                         debounce_wait=DIRECT_DEBOUNCE_WAIT
                     )
                     return

@@ -12,13 +12,19 @@ social/bilibili_client.py — B站开放接口客户端与高能交互层
 """
 import re
 import json
+import os
+import shutil
+import tempfile
 import time
 import random
 import httpx
 import asyncio
+from contextlib import suppress
+from pathlib import Path
 from typing import Optional, List, Dict, Any
 from config import BILI_CACHE_FILE
 from social.bilibili_auth import (
+    DEFAULT_BILI_HEADERS,
     load_bili_credential,
     load_bili_fingerprint,
     ensure_bili_fingerprints,
@@ -308,6 +314,68 @@ async def get_video_subtitles(bvid: str, cid: int = 0, credential: Optional["Cre
             }
     except Exception as e:
         return {"ok": False, "has_subtitle": False, "error": f"请求字幕异常: {e}"}
+
+
+async def fetch_bili_audio_clip(bvid: str, cid: int, max_duration_sec: int = 240,
+                                credential=None) -> str | None:
+    """返回截取的临时 MP3，由调用方删除。登录 Cookie 仅用于本地 Python 请求播放接口。"""
+    ffmpeg = shutil.which("ffmpeg")
+    if not ffmpeg or not re.fullmatch(r"BV[A-Za-z0-9]{10}", bvid or "") or not cid or max_duration_sec <= 0:
+        return None
+    clip = None
+    try:
+        cred = credential or load_bili_credential()
+        referer = f"https://www.bilibili.com/video/{bvid}"
+        headers = _build_bili_cookie_headers(cred) if cred else dict(DEFAULT_BILI_HEADERS)
+        headers.update(Referer=referer, Origin="https://www.bilibili.com")
+        params = await sign_wbi_params({"bvid": bvid, "cid": cid, "fnval": 16, "fourk": 0}, cred)
+        async with httpx.AsyncClient(timeout=10.0, trust_env=False) as client:
+            response = await client.get("https://api.bilibili.com/x/player/wbi/playurl",
+                                        params=params, headers=headers)
+            response.raise_for_status()
+            payload = response.json()
+        if payload.get("code") != 0:
+            return None
+        audio = payload["data"]["dash"]["audio"]
+        if not audio:
+            return None
+        # DASH 通常按码率降序排列；在有 bandwidth 时按真实码率选择。
+        stream = min(reversed(audio), key=lambda a: int(a.get("bandwidth") or 2**31))
+        url = stream.get("baseUrl") or stream.get("base_url") or ""
+        if not url.startswith(("https://", "http://")):
+            return None
+        with tempfile.NamedTemporaryFile(prefix="bili_audio_", suffix=".mp3", delete=False) as tmp:
+            clip = Path(tmp.name)
+        env = {k: v for k, v in os.environ.items() if k.lower() not in {"http_proxy", "https_proxy", "all_proxy"}}
+        # CDN 使用签名 URL；ffmpeg 只收公开 Referer，不接触登录凭证，也不输出签名 URL。
+        proc = await asyncio.create_subprocess_exec(
+            ffmpeg, "-nostdin", "-y", "-loglevel", "error", "-rw_timeout", "15000000",
+            "-protocol_whitelist", "http,https,tcp,tls", "-user_agent", headers["User-Agent"],
+            "-headers", f"Referer: {referer}\r\n", "-i", url, "-t", str(max_duration_sec),
+            "-vn", "-ac", "1", "-ar", "16000", "-b:a", "48k", "-map_metadata", "-1", str(clip),
+            env=env, stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL,
+        )
+        try:
+            await asyncio.wait_for(proc.wait(), timeout=90)
+        finally:
+            if proc.returncode is None:
+                with suppress(ProcessLookupError):
+                    proc.kill()
+                await proc.wait()
+        if proc.returncode == 0 and clip.stat().st_size > 0:
+            result = str(clip)
+            clip = None
+            return result
+    except Exception:
+        # 认证过期、DASH 不可用、ffmpeg 缺少编码器或超时，均继续故事板/字幕流程。
+        pass
+    finally:
+        if clip is not None:
+            try:
+                clip.unlink(missing_ok=True)
+            except OSError:
+                print("⚠️ [B站音频] 清理未完成的临时 MP3 失败。")
+    return None
 
 
 async def get_video_hot_comments(bvid: str, num: int = 15, credential: Optional["Credential"] = None) -> List[Dict[str, Any]]:

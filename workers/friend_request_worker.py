@@ -14,6 +14,8 @@ workers/friend_request_worker.py — 后台常驻 0-LLM 好友申请自动审批
 import time
 import asyncio
 from config import AGENT_ID, AGENT_NAME, BOT_QQ, MASTER_QQ, get_sister_info
+from core.decision_gates import check_doubt_friend_spam
+from core.free_api_gateway import is_feature_enabled
 from core.napcat_client import (
     set_friend_add_request, get_doubt_friends_add_request,
     set_doubt_friends_add_request, get_stranger_info,
@@ -54,11 +56,11 @@ async def enqueue_friend_request(
         "flag": flag_str,
         "comment": (comment or "").strip(),
         "nickname": (nickname or "").strip(),
-        "is_doubt": bool(is_doubt),
+        "is_doubt": is_doubt is True,
         "queued_at": time.time()
     }
     await FRIEND_REQ_QUEUE.put(item)
-    src_tag = "折叠过滤箱巡检" if is_doubt else "实时事件"
+    src_tag = "折叠过滤箱巡检" if item["is_doubt"] else "实时事件"
     print(f"📥 [好友申请入队] 来源:{src_tag} | QQ:{uid_str} | 验证留言:'{item['comment']}' | flag:{flag_str}")
 
 
@@ -97,6 +99,16 @@ async def _handle_single_friend_request(item: dict):
     comment = item["comment"]
     nickname = item["nickname"]
     is_doubt = item["is_doubt"]
+
+    if is_doubt is True and is_feature_enabled("doubt_friend_spam_guard_enabled"):
+        verdict = await check_doubt_friend_spam(nickname, comment)
+        if verdict.get("is_spam_ad", 0) > 0.88 and verdict.get("confidence", 0) >= 0.8:
+            res = await set_doubt_friends_add_request(flag, approve=False)
+            outcome = "已拒绝" if res.get("status") == "ok" or res.get("retcode") == 0 else "已停止自动通过，需手动处理"
+            report = f"疑虑好友申请疑似广告或引流，{outcome}。\n昵称：{nickname} ({uid_str})\n验证留言：{comment}"
+            await send_private_msg_raw(int(MASTER_QQ), report)
+            record_chat_archive(f"private_{MASTER_QQ}", BOT_QQ, AGENT_NAME, report, is_bot=True)
+            return
 
     # 1. 协议层立即默认同意好友申请
     approved = await _approve_at_protocol_level(flag, is_doubt)

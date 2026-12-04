@@ -4,9 +4,9 @@ workers/bili_worker.py — 弥酱 B站 高频自主冲浪、结构化冲浪手�
 核心机制：
 1. 作息节律感知：白天 08:30 ~ 22:30 高频动态巡视 (高斯间隔 20~40分钟)；夜间深度睡眠
 2. 三阶段精细冲浪：
-   - 阶段 1：零 Token 视频元数据粗筛与历史去重 (seen_bili_videos.json)
+   - 阶段 1：历史去重、元数据粗筛和前五名语义打分
    - 阶段 2：拉取详情、字幕全文(上限8000字)与前排热门评论(含楼中楼)
-   - 阶段 3：独立通道推理 (通过 BILI_AGY_SEMAPHORE 专属信号量，绝不抢占群聊槽位)
+   - 阶段 3：公开视频优先走 Free Tier，失败后通过 BILI_AGY_SEMAPHORE 调本地 agy
 3. 评论口吻轮盘 (COMMENT_STYLES)：细节考据 / 联想自嘲 / 半句留钩 / 热评搭茬 / 傲娇嘴硬
 4. 结构化【冲浪手账 (bili_notes)】：
    - 生成 bili_notes/{bvid}.json 深度手账与 today_bili_feed.json
@@ -24,19 +24,24 @@ import random
 import uuid
 import datetime
 import asyncio
+from pathlib import Path
+from urllib.parse import urlsplit
 from config import (
     BASE_DIR, MASTER_QQ, BILI_CACHE_FILE, BILI_SEEN_FILE, BOT_NAMESPACE,
     BILI_NOTES_DIR, BILI_INBOX_STATE_FILE, BILI_DYNAMIC_HISTORY_FILE,
     BILI_COMMENT_HISTORY_FILE, get_allowed_groups, BILI_AGY_EFFORT, FEATURE_SANDBOX, get_transcript_path
 )
 from core.state_manager import RECENT_GROUP_MSGS
+from core.decision_gates import score_bili_candidates
+from core.free_api_gateway import generate_text_or_json, is_feature_enabled, transcribe_audio_file
 from core.agy_runner import (
     BILI_AGY_SEMAPHORE, execute_agy_inference, get_daily_conv_id, get_last_agy_result
 )
 from core.napcat_client import send_private_msg_raw
 from social.bilibili_auth import load_bili_credential, verify_bili_credential
 from social.bilibili_client import (
-    search_videos, get_video_details, get_video_subtitles,
+    _download_bili_cover_bytes,
+    search_videos, get_video_details, get_video_subtitles, fetch_bili_audio_clip,
     get_video_hot_comments, favorite_video, like_video, follow_up, reply_video,
     report_video_heartbeat, rank_candidates_multi_factor, rank_candidates_by_freshness,
     get_bili_unread_messages, get_bili_received_replies, get_bili_received_at,
@@ -44,6 +49,7 @@ from social.bilibili_client import (
     BILI_FIXED_FOLDER_CATEGORIES, get_user_favorite_folders, publish_bili_dynamic
 )
 from social.mid_term_memory import add_mid_term_memory
+from social import vector_store as vectors
 from social.sandbox_room import record_bili_room_pin
 from attention.persona import STATIC_PERSONA
 
@@ -172,6 +178,157 @@ _BANNED_TEMPLATE_SUBSTRINGS = (
     "学到了点新东西",
     "不错，学到了",
 )
+
+BILI_NOTE_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "bvid": {"type": "string"},
+        "score": {"type": "integer", "minimum": 0, "maximum": 100},
+        "attitude": {"type": "string", "enum": ["喜欢安利", "普通无感", "吐槽踩雷"]},
+        "tier": {"type": "string", "enum": ["值得分享", "随便看看", "不值当"]},
+        "share_target": {"type": "string", "enum": ["group", "master_private", "none"]},
+        "quoted_detail": {"type": "string"},
+        "summary_points": {"type": "string"},
+        "highlight_or_slot": {"type": "string"},
+        "hot_memes": {"type": "string"},
+        "keywords": {"type": "array", "items": {"type": "string"}},
+        "one_sentence_comment": {"type": "string"},
+        "should_favorite": {"type": "boolean"},
+        "target_folder": {"type": "string"},
+        "should_comment": {"type": "boolean"},
+        "video_comment": {"type": "string"},
+        "target_rpid": {"type": "integer"},
+        "should_follow_up": {"type": "boolean"},
+    },
+}
+BILI_NOTE_SCHEMA["required"] = list(BILI_NOTE_SCHEMA["properties"])
+BILI_DYNAMIC_SCHEMA = {
+    "type": "object", "properties": {"content": {"type": "string"}}, "required": ["content"],
+}
+
+
+async def _transcribe_bili_clip(bvid: str, cid: int) -> str:
+    clip = None
+    try:
+        if is_feature_enabled("bili_transcribe_enabled"):
+            clip = await fetch_bili_audio_clip(bvid, cid)
+            if clip:
+                # 网关内部加载自定义热词，worker 不直接接触密钥配置。
+                result = await transcribe_audio_file(clip)
+                if result.get("ok"):
+                    return (result.get("text") or "").strip()
+    except Exception:
+        print("⚠️ [B站冲浪] 音频转写不可用，继续用现有字幕、故事板与评论。")
+    finally:
+        if clip:
+            # Windows 可能在网关超时后短暂保留上传句柄。
+            for attempt in range(4):
+                try:
+                    Path(clip).unlink(missing_ok=True)
+                    break
+                except OSError:
+                    if attempt == 3:
+                        print("⚠️ [B站冲浪] 转写临时 MP3 清理失败。")
+                    else:
+                        await asyncio.sleep(0.25 * (2 ** attempt))
+    return ""
+
+
+async def _index_bili_note(note, storyboard_path):
+    bvid = note["bvid"]
+    source = note.get("source_scene", "bili_notes")
+    if (not re.fullmatch(r"BV[A-Za-z0-9]+", bvid) or note.get("contains_master_private")
+            or not vectors.public_context(source, note.get("target_id"))):
+        return False
+    text = "\n".join(str(note.get(field) or "") for field in (
+        "title", "author", "summary_points", "quoted_detail", "highlight_or_slot", "hot_memes", "comment"))
+    text += "\n" + " ".join(map(str, note.get("keywords") or []))
+    parts = [text]
+    if storyboard_path:
+        try:
+            data = await asyncio.to_thread(Path(storyboard_path).read_bytes)
+            image = await asyncio.to_thread(vectors.image_part, data)
+            if image:
+                parts.append(image)
+        except OSError:
+            pass
+    cover = note.get("pic") or ""
+    if len(parts) == 1 and cover:
+        try:
+            data, _ = await _download_bili_cover_bytes(cover)
+            image = await asyncio.to_thread(vectors.image_part, data)
+            if image:
+                parts.append(image)
+        except Exception as exc:
+            print(f"[B站手账] 封面不可用，索引手账文字 ({type(exc).__name__})")
+    embedded = await vectors.embed([parts], source, note.get("target_id", ""), title=note["title"])
+    if embedded:
+        digest = vectors.content_hash(text + (vectors.content_hash(parts[1][0]) if len(parts) > 1 else ""))
+        return vectors.upsert_vector("bili_notes", bvid, digest, embedded[0])
+    return False
+
+
+async def _index_previous_bili_note():
+    """成功写入新手账后补一篇旧手账，避免启动时挤占整天的配额。"""
+    indexed = vectors.indexed_hashes("bili_notes")
+    for path in sorted(Path(BILI_NOTES_DIR).glob("BV*.json")):
+        if path.stem in indexed or path.is_symlink() or not re.fullmatch(r"BV[A-Za-z0-9]+", path.stem):
+            continue
+        try:
+            note = json.loads(path.read_text(encoding="utf-8"))
+            if (not isinstance(note, dict) or note.get("bvid") != path.stem or not note.get("title")
+                    or note.get("contains_master_private")
+                    or not vectors.public_context(note.get("source_scene", "bili_notes"), note.get("target_id"))):
+                continue
+            # 旧手账仅回取 B 站 CDN 封面，其他旧链接仍可用手账正文回填。
+            host = urlsplit(note.get("pic") or "").hostname or ""
+            if not host.endswith((".hdslb.com", ".biliimg.com", ".bilibili.com")):
+                note["pic"] = ""
+            await _index_bili_note(note, "")
+            return
+        except (ValueError, TypeError, OSError):
+            continue
+
+
+async def _public_bili_json(prompt, schema, scene, storyboard_path="") -> dict:
+    try:
+        images = None
+        if storyboard_path:
+            images = [(await asyncio.to_thread(Path(storyboard_path).read_bytes), "image/png")]
+        result = await generate_text_or_json(
+            pool="primary_quality", prompt=prompt, json_schema=schema, images=images,
+            privacy_ctx={"source_scene": scene},
+        )
+        data = result.get("json")
+        if result.get("ok") and isinstance(data, dict) and all(k in data for k in schema["required"]):
+            return data
+    except Exception:
+        print("⚠️ [B站冲浪] 云端生成不可用，回退本地 agy。")
+    return {}
+
+
+async def _local_bili_draft(channel, prompt, conv_id, effort, parse):
+    """保留 CLI 专属信号量及从原始会话记录找回结果的路径。"""
+    await execute_agy_inference(
+        chat_id_str=channel, prompt=prompt, dynamic_conv_id=conv_id, messages_list=[prompt],
+        custom_semaphore=BILI_AGY_SEMAPHORE, target_domains=["none"], effort=effort,
+    )
+    result = get_last_agy_result(channel)
+    draft = parse(result.get("response") or "")
+    if draft:
+        return draft
+    transcript = Path(get_transcript_path(result.get("conv_id") or conv_id))
+    if transcript.is_file():
+        for line in reversed(transcript.read_text(encoding="utf-8").splitlines()):
+            try:
+                entry = json.loads(line)
+            except ValueError:
+                continue
+            if isinstance(entry, dict) and entry.get("type") == "PLANNER_RESPONSE":
+                draft = parse(entry.get("content") or "")
+                if draft:
+                    break
+    return draft
 
 
 def load_bili_comment_history() -> list:
@@ -487,7 +644,7 @@ async def check_bili_inbox_and_dms():
                         target_id="group_common",
                         text=f"B站网友【{r.get('user_name')}】在视频《{r.get('video_title')}》下回复了弥酱的评论: “{r.get('source_content')}”",
                         tags=["B站互动", "评论回复", r.get("user_name")],
-                        importance=0.65
+                        importance=0.65, source_scene="bili_comment"
                     )
 
     # 2. 检查@我的消息
@@ -626,20 +783,20 @@ async def run_single_exploration_round() -> bool:
         keyword = random.choice(ALL_SURF_KEYWORDS)
         print(f"🏄 [B站冲浪] 弥酱开启本轮闲暇摸鱼，探索关键词: 【{keyword}】...")
 
-    # 2. 阶段 1: 零 Token 粗筛 (每轮仅粗筛前 5 个候选，5 个/批)
+    # 2. 阶段 1：全部新候选先走公式，只有前五进入一次 Decision 批量打分。
     candidates = await search_videos(keyword, num=15, order="totalrank")
     if not candidates:
         print("🏄 [B站冲浪] 未检索到有效视频，略过本轮。")
         return False
 
     seen_set = set(load_seen_bili_videos())
-    fresh_candidates = [c for c in candidates if c.get("bvid") and c.get("bvid") not in seen_set][:5]
+    fresh_candidates = [c for c in candidates if c.get("bvid") and c.get("bvid") not in seen_set]
     if not fresh_candidates:
         print("🏄 [B站冲浪] 本批次视频均已阅过，略过本轮。")
         return False
 
-    # 按多指标综合加权算法对本批最多 5 个粗筛候选重排优先度
     ranked_candidates = await rank_candidates_multi_factor(fresh_candidates, keyword=keyword)
+    ranked_candidates = await score_bili_candidates(ranked_candidates[:5], "、".join(ALL_SURF_KEYWORDS))
     if not ranked_candidates:
         print("🏄 [B站冲浪] 无符合综合优质标准的候选，略过本轮。")
         return False
@@ -652,7 +809,7 @@ async def run_single_exploration_round() -> bool:
         title = target_video.get("title")
         pub_str = target_video.get("_pubdate_str", "近期")
         tier_str = target_video.get("_time_tier", "近期")
-        score_prio = target_video.get("_multi_score", 0)
+        score_prio = target_video.get("_decision_score", target_video.get("_multi_score", 0))
         record_seen_bili_video(bvid)
 
         print(f"🎯 [B站冲浪] 锁定本轮唯一精看候选: 【{title}】({bvid}) [时效: {tier_str} ({pub_str}), 综合得分: {score_prio}]，拉取字幕与热评...")
@@ -678,6 +835,12 @@ async def run_single_exploration_round() -> bool:
         storyboard_path = ""
         storyboard_ts_str = ""
         if (not sub_res.get("has_subtitle")) or len(sub_text.strip()) < 120:
+            transcript = await _transcribe_bili_clip(bvid, cid)
+            if transcript:
+                prefix = (sub_text.strip() + "\n") if sub_text.strip() else ""
+                trimmed_subs = prefix + "【视频开头音频转写】\n" + extract_three_segment_subtitles(
+                    transcript, max_total_chars=3300 - len(prefix) - 12,
+                )
             try:
                 from social.bili_storyboard import fetch_and_build_video_storyboard
                 sb_res = await fetch_and_build_video_storyboard(bvid=bvid, cid=cid, title=title)
@@ -713,45 +876,28 @@ async def run_single_exploration_round() -> bool:
     ]
     recent_comments_hint = "\n".join(recent_comment_lines) if recent_comment_lines else "(暂无近期评论记录)"
 
-    folder_res = await get_user_favorite_folders()
-    existing_folders = folder_res.get("folders", []) if folder_res.get("ok") else []
-    existing_folder_titles = [
-        str(f.get("title", "")).strip()
-        for f in existing_folders
-        if f.get("title") and "默认收藏夹" not in str(f.get("title"))
-    ]
     fixed_cats_str = " / ".join(BILI_FIXED_FOLDER_CATEGORIES)
-    existing_folders_str = "、".join(existing_folder_titles) if existing_folder_titles else "(除默认收藏夹外暂未创建分类夹)"
 
     bd = bundles[0]
     det = bd["detail"]
-    sb_hint = ""
-    if bd.get("storyboard_path"):
-        sb_hint = (
-            f"- 🎞️【V1 无字幕故事板九宫格预览图】：{bd['storyboard_path']}（关键帧时间戳: {bd.get('storyboard_ts_str', '')}）\n"
-            f"  💡 请先调用内置 view_file(AbsolutePath='{bd['storyboard_path']}') 查看这张 3×3 画面故事板，结合真实画面细节再给出客观评价与 JSON！\n"
-        )
     videos_section = (
         f"===【精看视频 | bvid: {bd['bvid']}】===\n"
         f"- 标题：{bd['title']}\n"
         f"- UP主：{det.get('author')}\n"
         f"- 播放量：{det.get('play')}\n"
         f"- 简介：{det.get('desc', '')[:200]}\n"
-        f"- 视频字幕三段精华摘录（开头+中段+结尾，3300字内）：\n{bd['trimmed_subs']}\n"
-        f"{sb_hint}"
+        f"- 视频字幕或口播摘录：\n{bd['trimmed_subs']}\n"
         f"- 前排观众热评与楼中楼：\n{bd['comments_str']}\n"
     )
     expected_bvids = [bd["bvid"]]
 
     # 4. 阶段 3: 单视频精看评估（medium 强度 + target_domains=["none"] + 评分与口吻彻底解耦）
     eval_prompt = (
-        f"{STATIC_PERSONA}\n\n"
         f"【情境设定】：你现在在白天空闲时正在 B站 摸鱼冲浪，刚刚认真看完了下面这个视频。"
         "请以星见弥（弥酱）的真实内心第一视角，写下【冲浪手账】。\n"
         f"【本轮评论口吻风格】：{selected_style}\n"
         "【评分与评论口吻彻底解耦铁律】：**打分 (score) 与收藏意愿 (should_favorite) 只看视频本身的质量、干货与趣味！绝不能因为本轮随机抽到了“吐槽/考据/无感”评论风格就刻意压低评分或不点收藏！** 在 B 站随手点收藏就像存书签一样自然，只要视频有用、好玩、有梗或值得以后翻看即可收藏！\n\n"
         f"{videos_section}\n"
-        f"【账号现有分类收藏夹】：{existing_folders_str}\n"
         f"【固定 7 大分类收藏夹候选（决定收藏时从中选一个）】：{fixed_cats_str}\n\n"
         f"【你最近发过的评论（严禁语义/句式/口癖重复，禁止任何‘挺好玩的，学到了点新东西’类模板客套话）】：\n{recent_comments_hint}\n\n"
         "【客观评分与互动校准标准】：\n"
@@ -787,52 +933,26 @@ async def run_single_exploration_round() -> bool:
     diag["watched_count"] = int(diag.get("watched_count", 0)) + 1
 
     dynamic_conv_id = str(uuid.uuid5(BOT_NAMESPACE, f"bili_surf_{today_str}_{bd['bvid']}"))
-    try:
-        await execute_agy_inference(
-            chat_id_str="bili_worker_channel",
-            prompt=eval_prompt,
-            dynamic_conv_id=dynamic_conv_id,
-            messages_list=[eval_prompt],
-            custom_semaphore=BILI_AGY_SEMAPHORE,
-            target_domains=["none"],
-            effort="medium"
-        )
-    except Exception as e:
-        err_msg = f"大模型推理异常: {e}"
-        print(f"⚠️ [bili_worker] {err_msg}")
-        diag["json_fail_count"] = int(diag.get("json_fail_count", 0)) + 1
-        diag["last_error"] = err_msg
-        save_today_bili_feed(feed_data)
-        return False
-
-    last_res = get_last_agy_result("bili_worker_channel")
-    eval_items = []
-    if last_res.get("response"):
-        parsed_list = parse_bili_eval_json_list(last_res["response"], expected_bvids=expected_bvids)
-        if parsed_list:
-            eval_items = parsed_list
-
-    real_cid = last_res.get("conv_id") or dynamic_conv_id
-    transcript_path = get_transcript_path(real_cid)
-    if not eval_items and os.path.exists(transcript_path):
+    cloud_prompt = eval_prompt
+    if bd["storyboard_path"]:
+        cloud_prompt += f"\n请结合随附的 3×3 故事板（关键帧时间：{bd['storyboard_ts_str']}）评价。"
+    note = await _public_bili_json(cloud_prompt, BILI_NOTE_SCHEMA, "bili_video", bd["storyboard_path"])
+    eval_items = [note] if note.get("bvid") == bd["bvid"] else []
+    if not eval_items:
         try:
-            with open(transcript_path, "r", encoding="utf-8") as f:
-                lines = f.readlines()
-                for line in reversed(lines):
-                    if not line.strip():
-                        continue
-                    try:
-                        entry = json.loads(line)
-                    except Exception:
-                        continue
-                    if entry.get("type") == "PLANNER_RESPONSE":
-                        content = entry.get("content", "")
-                        parsed_list = parse_bili_eval_json_list(content, expected_bvids=expected_bvids)
-                        if parsed_list:
-                            eval_items = parsed_list
-                            break
+            folder_res = await get_user_favorite_folders()
+            titles = [str(f["title"]) for f in folder_res.get("folders", [])
+                      if f.get("title") and "默认收藏夹" not in str(f["title"])]
+            local_prompt = f"{STATIC_PERSONA}\n\n{eval_prompt}\n【账号现有分类收藏夹】：{'、'.join(titles) or '暂无'}"
+            if bd["storyboard_path"]:
+                local_prompt += (f"\n请调用 view_file(AbsolutePath='{bd['storyboard_path']}') 查看 3×3 故事板"
+                                 f"（关键帧时间：{bd['storyboard_ts_str']}）。")
+            eval_items = await _local_bili_draft(
+                "bili_worker_channel", local_prompt, dynamic_conv_id, "medium",
+                lambda response: parse_bili_eval_json_list(response, expected_bvids=expected_bvids),
+            )
         except Exception as e:
-            print(f"⚠️ [bili_worker] 解析评价 JSON 失败: {e}")
+            print(f"⚠️ [bili_worker] 本地 agy 生成手账失败: {e}")
 
     if not eval_items:
         err_msg = f"未能从响应中解析出有效评价 JSON ({expected_bvids})"
@@ -1022,11 +1142,17 @@ async def run_single_exploration_round() -> bool:
         try:
             os.makedirs(BILI_NOTES_DIR, exist_ok=True)
             note_file = os.path.join(BILI_NOTES_DIR, f"{bvid}.json")
-            with open(note_file, "w", encoding="utf-8") as f:
+            with open(note_file + ".tmp", "w", encoding="utf-8") as f:
                 json.dump(note_obj, f, ensure_ascii=False, indent=2)
+            os.replace(note_file + ".tmp", note_file)
         except Exception as e:
             print(f"⚠️ [bili_worker] 写入手账文件异常: {e}")
         else:
+            try:
+                if await _index_bili_note(note_obj, bd["storyboard_path"]):
+                    await _index_previous_bili_note()
+            except Exception as exc:
+                print(f"[B站手账] 本地手账已保存，本次建索引失败 ({type(exc).__name__})")
             if FEATURE_SANDBOX and score >= 75:
                 try:
                     record_bili_room_pin(title, comment_text or summary_points, bvid=bvid,
@@ -1040,7 +1166,8 @@ async def run_single_exploration_round() -> bool:
                 target_id="group_common",
                 text=f"B站看了视频《{title}》(UP:{author_name}) [链接: {video_url}]: {summary_points}。弥酱态度[{attitude}]: {comment_text}",
                 tags=keywords + [author_name, "B站视频", bvid],
-                importance=0.75 if score >= 75 else 0.55
+                importance=0.75 if score >= 75 else 0.55,
+                source_scene="bili_video"
             )
         except Exception as e:
             print(f"⚠️ [bili_worker] 写入中程记忆异常: {e}")
@@ -1221,21 +1348,13 @@ async def run_bili_daily_dynamic_once(today_str: str = "") -> dict:
             f"    笔记: {v.get('summary_points', '')[:90]} | 短评: {v_cmt}"
         )
 
-    inbox_state = load_bili_inbox_state()
-    inbox_note = ""
-    if inbox_state.get("last_check_ts"):
-        inbox_note = f"此外今天也顺便处理/回复了一些 B站 消息与评论区互动。"
-
     dyn_prompt = (
-        f"{STATIC_PERSONA}\n\n"
         f"【情境设定】：现在是 {target_date} {now_utc8.strftime('%H:%M')}，你正准备结束今天在 B站 的摸鱼冲浪，发一条专属【B站空间动态】总结今天刷 B站 的收获或吐槽。\n"
         f"【严格要求】：\n"
         f"1. **重心100%放在下面你今天真实看过的 B站 视频内容上**，禁止写成 QQ 群聊流水账、禁止莫名其妙提 QQ 群友日常！\n"
         f"2. 字数控制在 90~170 字，像一个在 B站 冲了一天浪的二次元少女睡前碎碎念，自然带点吐槽或安利，不要用分点列表，不要出现 Markdown 符号。\n"
         f"3. 文末或文中自然附带上今日印象最深视频的可点击链接 {top_url}（若只有一个视频就直接围绕它聊）。\n"
-        f"4. **只输出动态正文文本本身**，不要加任何解释、前缀或引号。\n\n"
-        f"【今日 B站 观看足迹 ({len(watched)} 条)】：\n" + "\n".join(video_lines) +
-        (f"\n【其他 B站 足迹】：{inbox_note}" if inbox_note else "")
+        f"【今日 B站 观看足迹 ({len(watched)} 条)】：\n" + "\n".join(video_lines)
     )
 
     conv_id = str(uuid.uuid5(BOT_NAMESPACE, f"bili_daily_dyn_{target_date}"))
@@ -1243,45 +1362,24 @@ async def run_bili_daily_dynamic_once(today_str: str = "") -> dict:
     diag["dynamic_attempts"] = int(diag.get("dynamic_attempts", 0)) + 1
     save_today_bili_feed(feed_data)
 
-    try:
-        await execute_agy_inference(
-            chat_id_str="bili_dynamic_channel",
-            prompt=dyn_prompt,
-            dynamic_conv_id=conv_id,
-            messages_list=[dyn_prompt],
-            custom_semaphore=BILI_AGY_SEMAPHORE,
-            target_domains=["none"],
-            effort=BILI_AGY_EFFORT,
-        )
-    except Exception as e:
-        err_msg = f"推理生成B站动态失败: {e}"
-        diag["last_error"] = err_msg
-        save_today_bili_feed(feed_data)
-        return {"ok": False, "error": err_msg}
-
-    last_res = get_last_agy_result("bili_dynamic_channel")
-    draft_text = ""
-    if last_res.get("response"):
-        draft_text = _clean_bili_dynamic_text(last_res["response"])
-
-    real_cid = last_res.get("conv_id") or conv_id
-    transcript_path = get_transcript_path(real_cid)
-    if not draft_text and os.path.exists(transcript_path):
+    dynamic = await _public_bili_json(
+        dyn_prompt + "\n用 JSON 的 content 字段返回动态正文。", BILI_DYNAMIC_SCHEMA, "bili_dynamic",
+    )
+    content = dynamic.get("content")
+    draft_text = _clean_bili_dynamic_text(content) if isinstance(content, str) else ""
+    if len(draft_text) < 12:
+        local_prompt = f"{STATIC_PERSONA}\n\n{dyn_prompt}\n只输出动态正文，不要加解释、前缀或引号。"
+        if load_bili_inbox_state().get("last_check_ts"):
+            local_prompt += "\n【其他 B站 足迹】：今天也顺便处理/回复了一些 B站 消息与评论区互动。"
         try:
-            with open(transcript_path, "r", encoding="utf-8") as f:
-                for line in reversed(f.readlines()):
-                    if not line.strip():
-                        continue
-                    try:
-                        entry = json.loads(line)
-                    except Exception:
-                        continue
-                    if entry.get("type") == "PLANNER_RESPONSE":
-                        draft_text = _clean_bili_dynamic_text(entry.get("content", ""))
-                        if draft_text:
-                            break
-        except Exception:
-            pass
+            draft_text = await _local_bili_draft(
+                "bili_dynamic_channel", local_prompt, conv_id, BILI_AGY_EFFORT, _clean_bili_dynamic_text,
+            )
+        except Exception as e:
+            err_msg = f"推理生成B站动态失败: {e}"
+            diag["last_error"] = err_msg
+            save_today_bili_feed(feed_data)
+            return {"ok": False, "error": err_msg}
 
     if not draft_text or len(draft_text) < 12:
         err_msg = "生成的B站动态文本过短或为空"

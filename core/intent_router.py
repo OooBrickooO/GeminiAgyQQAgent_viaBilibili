@@ -65,6 +65,36 @@ RE_DESKPET = re.compile(
     re.IGNORECASE
 )
 
+# QQ MCP 把点歌注册在 chat，把空间工具注册在 system_admin。
+_GATE_DOMAINS = {"need_music": "chat", "need_memory": "memory", "need_game": "game",
+                 "need_sandbox": "sandbox", "need_deskpet": "deskpet", "need_bili": "bili",
+                 "need_qzone": "system_admin", "need_trend": "trends"}
+_DOMAIN_CUES = {"deskpet": RE_DESKPET, "bili": RE_BILI, "game": RE_GAME, "sandbox": RE_SANDBOX_ROOM,
+                "system_admin": RE_SYSTEM_ADMIN, "trends": RE_TRENDS}
+_NEGATION = re.compile(r"别|不要|不用|不必|无需|禁止|停止|取消")
+
+
+def _negated_clauses(text):
+    return [clause for clause in re.split(r"[，。！？；,;\n]", text) if _NEGATION.search(clause)]
+
+
+def queued_group_tool_signal(messages: list, caller: str) -> dict:
+    """合包中保留各条明确的工具请求，同一工具最后一次请求或取消生效。"""
+    merged = {}
+    for msg in messages:
+        signal = getattr(msg, "semantic_signal", None)
+        if not signal:
+            continue
+        clauses = _negated_clauses(msg.source_text)
+        for key, domain in _GATE_DOMAINS.items():
+            if domain == "deskpet" and str(msg.sender_id) != caller:
+                continue
+            prob = signal[key]
+            cue = _DOMAIN_CUES.get(domain)
+            if prob >= 0.65 or (prob <= 0.2 and cue and any(cue.search(c) for c in clauses)):
+                merged[key] = prob
+    return merged
+
 # 深度记忆检索指令线索
 RE_DEEP_MEMORY_CUES = re.compile(
     r'(记得|之前|上次|昨天|前天|答应|约定|升级|完成|忘了|忘掉|回忆|印象|多久|什么时候)',
@@ -281,9 +311,10 @@ async def route_message_domains(
     force_all: bool = False,
     chat_id_str: str = "",
     recent_context_text: str = "",
+    semantic_signal: dict | None = None,
 ) -> list[str]:
     """
-    0ms 本地极速意图路由主入口（方案 T1：场景物理分桶 + 近2轮滑窗嗅探 + 会话级域粘性）。
+    场景分桶、近两轮滑窗与会话粘性；群聊可复用收信时的 Decision 批结果。
     返回本次推理应激活的工具领域列表，如: ["bili", "chat", "meme", "memory", "trends"]
     """
     def _filter_by_features(doms: set[str]) -> list[str]:
@@ -337,6 +368,22 @@ async def route_message_domains(
                 update_session_sticky_domains(cid_str, newly_hit)
             except Exception:
                 pass
+
+    def group_hits(new_hits, sticky):
+        if not semantic_signal or is_private or not cid_str.startswith("group_"):
+            return new_hits, sticky
+        clauses = _negated_clauses(clean_text)
+        for key, domain in _GATE_DOMAINS.items():
+            prob = semantic_signal.get(key)
+            if prob is None or (domain == "deskpet" and not is_master):
+                continue
+            if prob >= 0.65:
+                new_hits.add(domain)
+            elif (prob <= 0.2 and domain in _DOMAIN_CUES and any(_DOMAIN_CUES[domain].search(c) for c in clauses)
+                  and not (domain == "game" and game_active)):
+                new_hits.discard(domain)
+                sticky.discard(domain)
+        return new_hits, sticky
 
     room_hit = {"sandbox"} if FEATURE_SANDBOX and RE_SANDBOX_ROOM.search(probe_text) else set()
 
@@ -408,6 +455,7 @@ async def route_message_domains(
             newly_hit.add("deskpet")
 
         allowed_sticky = sticky_domains & {"bili", "group_admin", "system_admin", "game", "deskpet", "sandbox"}
+        newly_hit, allowed_sticky = group_hits(newly_hit, allowed_sticky)
         domains |= allowed_sticky | newly_hit
         _persist_sticky(newly_hit)
         return _filter_by_features(domains)
@@ -431,7 +479,8 @@ async def route_message_domains(
     allowed_non_master_sticky = {"trends", "bili", "game", "system_admin", "sandbox"}
     if not is_private:
         allowed_non_master_sticky.add("group_admin")
-    domains |= (sticky_domains & allowed_non_master_sticky) | newly_hit
+    newly_hit, allowed_sticky = group_hits(newly_hit, sticky_domains & allowed_non_master_sticky)
+    domains |= allowed_sticky | newly_hit
     _persist_sticky(newly_hit)
 
     # 敏感写入(publish)与移出特关等在 tools/qzone_tools.py 底层仍受 AGY_CALLER_ID == MASTER_QQ 硬权限锁保护

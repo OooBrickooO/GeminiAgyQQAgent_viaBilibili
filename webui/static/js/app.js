@@ -105,6 +105,7 @@ const App = {
 
   applyAgentProfileUI(agentMeta) {
     if (!agentMeta) return;
+    window.dispatchEvent(new CustomEvent("webui-agent-selected", { detail: agentMeta.agent_id }));
     const fullName = agentMeta.full_name || agentMeta.name || agentMeta.agent_id;
     const englishTag = agentMeta.english_tag || agentMeta.agent_id || "";
     const features = agentMeta.features || {};

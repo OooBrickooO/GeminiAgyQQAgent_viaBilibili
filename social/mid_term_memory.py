@@ -15,9 +15,12 @@ import re
 import json
 import time
 import math
-import random
+import threading
+import uuid
 import datetime
 import hashlib
+from social import vector_store as vectors
+from social.sandbox_storage import state_lock
 from config import (
     AGENT_ENGLISH_TAG,
     AGENT_FULL_NAME,
@@ -30,6 +33,7 @@ from config import (
 
 MAX_MID_TERM_ENTRIES = 450
 BASE_HALF_LIFE_DAYS = 3.5
+_L2_LOCK = threading.Lock()
 
 # 问句与日常口水话停用词表 (对齐 dsh-fish-memory，自名唤名词按当前 Agent 动态生成)
 QUERY_STOP = {
@@ -142,6 +146,11 @@ def save_mid_term_memories(entries: list):
 
 def delete_mid_term_memory(memory_id: str = "", text: str = "") -> bool:
     """根据 memory_id（或回退匹配 text）手动删除指定的 L2 中程温感记忆"""
+    with state_lock(MID_TERM_MEMORY_FILE, _L2_LOCK):
+        return _delete_local(memory_id, text)
+
+
+def _delete_local(memory_id, text):
     entries = load_mid_term_memories()
     if not entries:
         return False
@@ -159,6 +168,7 @@ def delete_mid_term_memory(memory_id: str = "", text: str = "") -> bool:
         if not removed:
             if (clean_id and eid == clean_id) or (clean_txt and etxt == clean_txt):
                 removed = True
+                vectors.delete_vector("l2_public", eid)
                 continue
         new_entries.append(e)
 
@@ -245,51 +255,90 @@ def add_mid_term_memory(
     if not clean_text or len(clean_text) < 4:
         return {}
 
+    target_str = str(target_id).strip()
+    clean_scene = vectors.memory_scene(source_scene, target_str)
+    with state_lock(MID_TERM_MEMORY_FILE, _L2_LOCK):
+        item = _add_local(target_str, clean_text, clean_scene, importance, tags, related)
+    if vectors.public_context(clean_scene, target_str):
+        merged = vectors.schedule(_index_l2(item.copy()))
+        if merged:
+            return merged
+    return item
+
+
+def _reinforce(entry, text, importance, tags, related, now):
+    activation = _compute_activation(entry, now)
+    entry.update(text=text, activation=round(min(1., activation + .25 * (1. - activation)), 3),
+                 importance=round(max(float(entry.get("importance", .5)), importance), 2),
+                 last_recalled_at=now)
+    for key, extra, limit in (("tags", tags, 8), ("related", related, 12)):
+        if extra:
+            entry[key] = list(dict.fromkeys([*extra, *(entry.get(key) or [])]))[:limit]
+
+
+async def _index_l2(item):
+    text, scene, target = item["text"], item["source_scene"], item["target_id"]
+    digest = vectors.content_hash(text)
+    if vectors.indexed_hashes("l2_public").get(item["id"]) == digest:
+        return
+    embedded = await vectors.embed([text], scene, target, title="近期记忆")
+    if not embedded:
+        return
+    with state_lock(MID_TERM_MEMORY_FILE, _L2_LOCK):
+        entries = load_mid_term_memories()
+        peers = {e["id"]: e for e in entries if e.get("source_scene") == scene and e.get("target_id") == target}
+        current = peers.pop(item["id"], None)
+        if not current or current["text"] != text:
+            return
+        duplicate = vectors.find_near_duplicate("l2_public", embedded[0], .84, item_ids=peers)
+        if duplicate:
+            peer = peers[duplicate[0]]
+            # 保留最早的 ID 和最新的文字，即使两个云请求逆序完成。
+            older, newer = sorted((peer, current), key=lambda e: (e.get("created_at", 0), e["id"]))
+            _reinforce(older, newer["text"], float(newer.get("importance", .5)),
+                       newer.get("tags"), newer.get("related"), time.time())
+            if newer is peer:
+                # peer 已经入索引；两个条目的最新版本在 peer 上。
+                existing = vectors.get_vector("l2_public", peer["id"])
+                if existing is not None:
+                    embedded[0] = existing
+            save_mid_term_memories([e for e in entries if e["id"] != newer["id"]])
+            vectors.delete_vector("l2_public", newer["id"])
+            current = older
+        vectors.upsert_vector("l2_public", current["id"], vectors.content_hash(current["text"]), embedded[0])
+        return current
+
+
+def _add_local(target_str, clean_text, clean_scene, importance, tags, related):
     now_ts = time.time()
     entries = load_mid_term_memories()
-    target_str = str(target_id).strip()
-    clean_scene = str(source_scene or "").strip()
-    if not clean_scene:
-        lock_type = os.environ.get("QQ_LOCKED_TARGET_TYPE", "").strip()
-        lock_id = os.environ.get("QQ_LOCKED_TARGET_ID", "").strip()
-        if lock_type == "private":
-            clean_scene = f"private_{lock_id}" if lock_id else "private"
-        elif lock_type == "group" and lock_id:
-            clean_scene = f"group_{lock_id}"
-
     # 1. 淘汰已经彻底衰减的陈旧条目 (A(t) < 0.08)
     alive_entries = []
     for e in entries:
         if _compute_activation(e, now_ts) >= 0.08:
             alive_entries.append(e)
+        else:
+            vectors.delete_vector("l2_public", e["id"])
 
     # 2. 检查是否与同一 target_id 下的已有记忆高度重复，若是则强化合并
     new_tokens = set(extract_query_tokens(clean_text))
     for e in alive_entries:
         if str(e.get("target_id")) == target_str:
             old_scene = str(e.get("source_scene", "")).strip()
-            if clean_scene and old_scene and old_scene != clean_scene:
+            if old_scene != clean_scene:
                 continue
             old_tokens = set(extract_query_tokens(e.get("text", "")))
             if old_tokens and new_tokens:
                 overlap = len(new_tokens & old_tokens) / max(1, min(len(new_tokens), len(old_tokens)))
                 if overlap >= 0.65:
-                    cur_a = _compute_activation(e, now_ts)
-                    e["text"] = clean_text
-                    if clean_scene and not old_scene:
-                        e["source_scene"] = clean_scene
-                    e["activation"] = round(min(1.0, cur_a + 0.25 * (1.0 - cur_a)), 3)
-                    e["importance"] = round(max(float(e.get("importance", 0.5)), float(importance)), 2)
-                    e["last_recalled_at"] = now_ts
-                    if tags:
-                        e["tags"] = list(set((e.get("tags") or []) + list(tags)))[:8]
-                    if related:
-                        e["related"] = list(set((e.get("related") or []) + list(related)))[:12]
+                    if e["text"] != clean_text:
+                        vectors.delete_vector("l2_public", e["id"])
+                    _reinforce(e, clean_text, float(importance), tags, related, now_ts)
                     save_mid_term_memories(alive_entries)
                     return e
 
     item = {
-        "id": f"mt_{int(now_ts)}_{random.randint(100, 999)}",
+        "id": f"mt_{uuid.uuid4().hex}",
         "target_id": target_str,
         "source_scene": clean_scene,
         "text": clean_text,
@@ -308,6 +357,8 @@ def add_mid_term_memory(
             key=lambda x: _compute_activation(x, now_ts) * (0.5 + 0.5 * float(x.get("importance", 0.5))),
             reverse=True
         )
+        for old in alive_entries[MAX_MID_TERM_ENTRIES:]:
+            vectors.delete_vector("l2_public", old["id"])
         alive_entries = alive_entries[:MAX_MID_TERM_ENTRIES]
 
     save_mid_term_memories(alive_entries)
@@ -364,6 +415,8 @@ def recall_mid_term_memories(
             continue
         if cur_group_scene:
             src_scene = str(e.get("source_scene", "")).strip()
+            if src_scene.startswith("group_") and src_scene != cur_group_scene:
+                continue
             if tid == sender_str:
                 if src_scene != cur_group_scene and src_scene not in ("private", f"private_{sender_str}"):
                     continue
@@ -378,6 +431,16 @@ def recall_mid_term_memories(
 
     if not candidates:
         return ""
+
+    semantic = {}
+    if cur_group_scene and vectors.public_context(cur_group_scene):
+        indexed = vectors.indexed_hashes("l2_public")
+        eligible = [e["id"] for e in candidates if e["id"] in indexed
+                    and vectors.public_context(e.get("source_scene"), e.get("target_id"))
+                    and indexed[e["id"]] == vectors.content_hash(e["text"])]
+        if eligible:
+            query_vec = vectors.query_vector(query_text, cur_group_scene, prompt=True)
+            semantic = dict(vectors.search_topk("l2_public", query_vec, len(eligible), .52, item_ids=eligible))
 
     # 统计词元在候选库中的文档频率 df(t)，计算稀有度权重 w(t) = 1 / ln(2 + df)
     df_map = {}
@@ -404,11 +467,10 @@ def recall_mid_term_memories(
             elif qt in rel_toks or qt in rel_str:
                 s_raw += w * 0.45
 
-        if s_raw <= 0.0:
-            continue
-
         # 饱和证据度 C = 1 - exp(-0.65 * S_raw)
         c_val = 1.0 - math.exp(-0.65 * s_raw)
+        if e["id"] in semantic:
+            c_val = .6 * c_val + .4 * semantic[e["id"]]
         tid = str(e.get("target_id", "")).strip()
         src_scene = str(e.get("source_scene", "")).strip()
         is_private_in_group = bool(cur_group_scene and src_scene.startswith("private"))
@@ -428,6 +490,8 @@ def recall_mid_term_memories(
                 min_p_score = 0.18
             else:
                 continue
+        elif e["id"] in semantic:
+            min_p_score = .16
         elif c_val < 0.26:
             continue
 
@@ -444,7 +508,7 @@ def recall_mid_term_memories(
     selected = scored[:top_k]
 
     # 对成功闪回的条目执行重提强化 (间隔满 10 分钟才重复强化，防止单轮刷满)
-    modified = False
+    reinforced = {}
     lines = []
     for _, act, e in selected:
         time_label = _relative_time_label(float(e.get("created_at", now_ts)), now_ts)
@@ -465,10 +529,16 @@ def recall_mid_term_memories(
         if now_ts - float(e.get("last_recalled_at", 0.0)) >= 600.0:
             e["activation"] = round(min(1.0, act + 0.20 * (1.0 - act)), 3)
             e["last_recalled_at"] = now_ts
-            modified = True
+            reinforced[e["id"]] = e
 
-    if modified:
-        save_mid_term_memories(entries)
+    if reinforced:
+        with state_lock(MID_TERM_MEMORY_FILE, _L2_LOCK):
+            latest = load_mid_term_memories()
+            for row in latest:
+                updated = reinforced.get(row["id"])
+                if updated and row.get("last_recalled_at", 0) < now_ts and row["text"] == updated["text"]:
+                    row.update(activation=updated["activation"], last_recalled_at=now_ts)
+            save_mid_term_memories(latest)
 
     return (
         "【脑海中自然闪回的近期记忆（供参考，若契合当前话题可自然顺口提起，不契合则忽略）】：\n"

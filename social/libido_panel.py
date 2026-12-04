@@ -442,7 +442,8 @@ def build_libido_injection_block(user_id_str: str, is_private: bool = True, is_c
 # ============================================================
 # 写入动作：事件记账（同日递减）、手动设值、解决归位、手动睡醒、权限与参数配置
 # ============================================================
-def apply_libido_event(delta: int, note: str = "", now_ms: Optional[int] = None) -> dict:
+def apply_libido_event(delta: int, note: str = "", now_ms: Optional[int] = None,
+                       *, semantic_signal: dict | None = None) -> dict:
     """记入一次正/负事件：同日正向按 100% / 75% / 50% / 25% 递减，负向不打折"""
     st = load_libido_state(force=True)
     now = now_ms if now_ms is not None else _now_ms()
@@ -452,6 +453,8 @@ def apply_libido_event(delta: int, note: str = "", now_ms: Optional[int] = None)
     wake = view["wake"]
 
     raw_delta = int(delta)
+    if raw_delta > 0 and semantic_signal and (semantic_signal["is_sarcasm"] or semantic_signal["user_tone"] == "harsh"):
+        raw_delta = -min(raw_delta, round(semantic_signal["tone_intensity"]))
     applied = raw_delta
     tally = st.get("tally") if isinstance(st.get("tally"), dict) else {}
     if raw_delta > 0:

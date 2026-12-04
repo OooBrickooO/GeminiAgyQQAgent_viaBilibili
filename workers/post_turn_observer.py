@@ -16,6 +16,8 @@ import json
 import uuid
 import time
 import asyncio
+from core import free_api_gateway
+from core.decision_gates import should_run_post_turn_observer
 from config import (
     AGENT_FULL_NAME,
     AGENT_ID,
@@ -33,6 +35,7 @@ from config import (
     get_agy_env,
 )
 from social.mood_manager import apply_mood_update, get_mood_brief_for_observer
+from social.mood_lexicon import describe_group_tone
 from social.libido_panel import is_libido_allowed, apply_libido_event, trigger_resolve
 from social.plasticity import (
     evaluate_plasticity_authority, is_plasticity_enabled,
@@ -43,7 +46,7 @@ from social.affection import (
     add_pending_thought, resolve_pending_thought, get_active_pending_thoughts
 )
 from social.mid_term_memory import (
-    add_mid_term_memory, get_recent_memories_for_observer, delete_mid_term_memory
+    add_mid_term_memory, load_mid_term_memories, delete_mid_term_memory
 )
 from social.long_term_memory import (
     upsert_permanent_fact, get_active_facts_for_observer,
@@ -54,6 +57,92 @@ _MEANINGFUL_OR_PROMISE_CUE_RE = re.compile(
     r"(约定|承诺|答应|记得|别忘|明天|后天|凌晨|今晚|周末|升级|更新|面试|考试|礼物|"
     r"买|喜欢|讨厌|生气|难过|委屈|开心|害羞|吃醋|生病|感冒|发烧|住院|完成|搞定|弄好|好了|做了)"
 )
+
+
+def _object(**fields):
+    return {"type": "OBJECT", "properties": fields}
+
+
+def _array(items):
+    return {"type": "ARRAY", "items": items}
+
+
+_STRING = {"type": "STRING"}
+_NUMBER = {"type": "NUMBER"}
+_BOOL = {"type": "BOOLEAN"}
+_AFFECTION = _object(mood_resonance=_NUMBER, calibrate_score={"type": "NUMBER", "nullable": True},
+                     reason=_STRING)
+POST_TURN_SCHEMA = _object(
+    mood=_object(mood_delta=_NUMBER, reason=_STRING, dims=_object(**{
+        key: _NUMBER for key in ("happy", "calm", "sweet", "proud", "worry", "sulky", "jealous")
+    })),
+    affection=_AFFECTION,
+    memory=_object(
+        resolved_ids=_array(_STRING), resolved_thought_keyword=_STRING, new_pending_thought=_STRING,
+        mid_term_events=_array(_object(should_save=_BOOL, target_id=_STRING, text=_STRING,
+                                       importance=_NUMBER, tags=_array(_STRING), related=_array(_STRING))),
+        long_term_facts=_array(_object(should_save=_BOOL, target_id=_STRING, category=_STRING,
+                                       fact_key=_STRING, content=_STRING, keywords=_STRING)),
+    ),
+    libido_event=_object(delta=_NUMBER, resolved=_BOOL, note=_STRING),
+    plasticity=_array(_object(
+        evidence_id=_STRING, observation_note=_STRING, habit_candidate=_STRING,
+        interest_candidate=_STRING, relation_scope=_STRING, relational_note=_STRING, vibe_tag=_STRING,
+        trait_nudges=_object(**{key: _NUMBER for key in (
+            "warmth", "sharpness", "playfulness", "rationality", "expressiveness", "dependence"
+        )}),
+    )),
+)
+
+
+def _memory_checklist(uid: str, scene: str) -> list:
+    def origin(item):
+        source = item.get("source_scene")
+        if item.get("contains_master_private", False) is not False or item.get("chat_id", source) != source:
+            return None
+        return source
+
+    entries = []
+    for pt in get_active_pending_thoughts(uid, current_scene=scene):
+        entries.append((f"pt:{pt.get('id', '')}", origin(pt),
+                        f"(心事/{pt.get('created_at', '')}) {pt.get('thought', '')}"))
+    for fact in get_active_facts_for_observer(uid, limit=12):
+        entries.append((f"l3:{fact.get('id', '')}", origin(fact),
+                        f"({fact.get('category', 'user_fact')}/{fact.get('created_at', '')}) {fact.get('content', '')}"))
+    # 旧版 observer L2 简表不含来源。直接从同一份原始记录取来源和正文。
+    now = time.time()
+    recent = [m for m in load_mid_term_memories() if str(m.get("target_id")) == uid
+              and m.get("id") and m.get("text")
+              and 0 <= now - float(m.get("created_at", 0)) <= 7 * 86400]
+    for memory in sorted(recent, key=lambda m: float(m["created_at"]), reverse=True)[:8]:
+        entries.append((f"l2:{memory['id']}", origin(memory), f"(近期动态) {memory['text']}"))
+    return entries
+
+
+def public_chat_excerpt(text: str) -> str:
+    """旧档案中的 QQ 回复引用会展开其他消息；引用缓存没有保存其会话来源。"""
+    before, marker, _ = text.partition("【回复 @")
+    return before + "[引用]" if marker else text
+
+
+async def _local_observation(prompt: str) -> dict:
+    from core.agy_runner import OBSERVER_AGY_SEMAPHORE
+
+    model_flags, _, _ = build_agy_model_flags(effort=OBSERVER_AGY_EFFORT, allow_low=True)
+    async with OBSERVER_AGY_SEMAPHORE:
+        proc = await asyncio.create_subprocess_exec(
+            AGY_EXECUTABLE, *model_flags, "--dangerously-skip-permissions", "--prompt", prompt,
+            cwd=BASE_DIR, env={**get_agy_env(), "AGY_TOOL_DOMAINS": "none"},
+            stdin=asyncio.subprocess.DEVNULL, stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.DEVNULL,
+        )
+        try:
+            stdout, _ = await asyncio.wait_for(proc.communicate(), timeout=55.0)
+        finally:
+            if proc.returncode is None:
+                proc.kill()
+                await proc.wait()
+    return _extract_json_dict(stdout.decode("utf-8", errors="replace")) if proc.returncode == 0 else {}
 
 
 def check_bot_spoke_in_turn(state_key: str, since_ts: float) -> tuple:
@@ -249,8 +338,6 @@ async def consolidate_session_memory(session_snapshot: dict):
     - primary_sender_id: str
     - turns_log: list of {"sender_id": str, "user_messages": list, "bot_reply": str, "time": float}
     """
-    from core.agy_runner import OBSERVER_AGY_SEMAPHORE
-
     try:
         turns_log = session_snapshot.get("turns_log") or []
         if not turns_log:
@@ -287,11 +374,26 @@ async def consolidate_session_memory(session_snapshot: dict):
 
         # 组装整场会话的完整对话实录
         dialogue_lines = []
+        group_dialogue = []
+        message_signals = []
         for idx, t in enumerate(turns_log, 1):
             sid = str(t.get("sender_id", "未知"))
-            u_msgs = "\n  ".join(t.get("user_messages") or [])
+            messages = t.get("user_messages") or []
+            u_msgs = "\n  ".join(messages)
             b_rep = t.get("bot_reply", "").strip()
             dialogue_lines.append(f"【第 {idx} 轮】\n- 对方({sid}): {u_msgs}\n- {AGENT_NAME}回复: {b_rep}")
+            if not is_private:
+                # 系统主动冒泡的输入含补充上下文；云端仅采集真实发言和群内已发送的回复。
+                public_lines = []
+                for msg in messages if sid != "系统" else []:
+                    line = public_chat_excerpt(re.sub(r'\[CQ:[^\]]+\]', '', getattr(msg, "source_text", str(msg))))
+                    signal = getattr(msg, "semantic_signal", None)
+                    message_signals.append(signal)
+                    if signal:
+                        line += f"（语气：{describe_group_tone(signal)}）"
+                    public_lines.append(line)
+                public_msgs = "\n  ".join(public_lines)
+                group_dialogue.append(f"【第 {idx} 轮】\n- 对方({sid}): {public_msgs}\n- {AGENT_NAME}回复: {public_chat_excerpt(b_rep)}")
 
         full_dialogue_text = "\n\n".join(dialogue_lines)
         if len(full_dialogue_text) > 2800:
@@ -307,8 +409,8 @@ async def consolidate_session_memory(session_snapshot: dict):
             scene_str = f"group_{group_id}"
             scene_desc = f"在QQ群({group_id})的多轮互动会话"
 
-        mood_brief = get_mood_brief_for_observer()
         participant_infos = []
+        group_participants = []
         any_need_calib = False
         for uid in active_participants:
             prof = get_user_profile(uid)
@@ -320,6 +422,7 @@ async def consolidate_session_memory(session_snapshot: dict):
                 any_need_calib = True
             calib_txt = "【需定级：请在 calibrate_score 给 -10~280】" if u_need_calib else "无需定级填 null"
             participant_infos.append(f"  * {uid}: 好感 {u_aff:.1f}/1000.0 ({calib_txt})")
+            group_participants.append(f"  * {uid}: {calib_txt}")
         participants_block = "\n".join(participant_infos) if participant_infos else "  * (无)"
 
         # 5-3: 纯极短无情绪/无约定水聊轻量直结，省去整场观察者 LLM 调用
@@ -338,6 +441,7 @@ async def consolidate_session_memory(session_snapshot: dict):
         if (
             not any_need_calib
             and not has_rich_media
+            and not any(s and (s["is_sarcasm"] or s["user_tone"] != "neutral") for s in message_signals)
             and len(turns_log) <= 2
             and len(merged_user_text) < 18
             and not _MEANINGFUL_OR_PROMISE_CUE_RE.search(merged_user_text)
@@ -350,21 +454,9 @@ async def consolidate_session_memory(session_snapshot: dict):
         growth_evidence = _growth_evidence(active_participants, turns_log)
 
         # 2A: 拉取当前用户活跃的三层待办/约定清单供本次准确按 ID 核销
-        checklist_lines = []
+        checklist = []
         if primary_sender not in ("系统", str(BOT_QQ), ""):
-            for pt in get_active_pending_thoughts(primary_sender, current_scene=scene_str):
-                checklist_lines.append(f"- [pt:{pt.get('id')}] (心事/{pt.get('created_at', '')}) {pt.get('thought', '')}")
-            for l3 in get_active_facts_for_observer(primary_sender, limit=12):
-                checklist_lines.append(f"- [l3:{l3.get('id')}] ({l3.get('category', 'user_fact')}/{l3.get('created_at', '')}) {l3.get('content', '')}")
-            for l2 in get_recent_memories_for_observer(primary_sender, max_age_days=7.0, limit=8):
-                checklist_lines.append(f"- [l2:{l2.get('id')}] (近期动态) {l2.get('text', '')}")
-
-        checklist_block = (
-            "\n【该用户当前未完结的心事/约定/近期动态清单（若本场对话已明确聊完、兑现或完成，务必将对应方括号ID填入 resolved_ids！）】：\n"
-            + "\n".join(checklist_lines)
-            + "\n"
-            if checklist_lines else ""
-        )
+            checklist = _memory_checklist(primary_sender, scene_str)
 
         print(f"🧹 [会话记忆与情感整理] 通道 {chat_id_str} 结算触发 (共 {len(turns_log)} 轮对话)，开始整理记忆与情感沉淀...")
 
@@ -395,7 +487,8 @@ async def consolidate_session_memory(session_snapshot: dict):
         growth_json = ""
         if growth_evidence:
             quotes = [
-                {"id": ref, "用户": s["uid"], "原话": s["user_text"], "回复": s["bot_text"]}
+                {"id": ref, "用户": s["uid"], "原话": public_chat_excerpt(s["user_text"]),
+                 "回复": public_chat_excerpt(s["bot_text"])}
                 for ref, s in growth_evidence.items()
             ]
             growth_rule = (
@@ -413,14 +506,12 @@ async def consolidate_session_memory(session_snapshot: dict):
                 '"habit_candidate":"","interest_candidate":"","relation_scope":"speaker","relational_note":"","vibe_tag":""}]'
             )
 
-        consolidate_prompt = (
+        intro = (
             "【极速记忆整理铁律】：本任务为会话结束后的结构化记忆归档与情感结算，请直奔主题，严禁调用任何工具，严格只输出纯 JSON 对象！\n\n"
             f"你是{AGENT_FULL_NAME}（{AGENT_NAME}）的会话记忆与情绪整理器。请阅读下方对话实录，完成情绪更新、好感共鸣结算与长短期记忆提炼：\n\n"
             f"【会话场景】：{scene_desc}\n"
-            f"【{AGENT_NAME}此前情绪状态】：{mood_brief}\n"
-            f"【本场实质互动对象列表】：\n{participants_block}\n"
-            f"{checklist_block}"
-            f"【本场会话实录（共 {len(turns_log)} 轮）】：\n{full_dialogue_text}\n\n"
+        )
+        body = (
             "【整理规则】：\n"
             "1. mood (情绪变化 — 鲜明灵动且遵守防通胀源头限流铁律！)：\n"
             "   - mood_delta: 整数 -18 到 +18（聊得开心/被哄/愉快给 +6 ~ +14，超开心给 +15 ~ +18；委屈/被冷落/不快给 -6 ~ -18）。\n"
@@ -470,31 +561,75 @@ async def consolidate_session_memory(session_snapshot: dict):
             "```"
         )
 
-        model_flags, _, _ = build_agy_model_flags(effort=OBSERVER_AGY_EFFORT, allow_low=True)
-        cmd = [
-            AGY_EXECUTABLE,
-            *model_flags,
-            "--dangerously-skip-permissions",
-            "--prompt", consolidate_prompt
-        ]
+        def prompt_for(entries, dialogue, participants, mood_context=""):
+            checklist_block = ""
+            if entries:
+                checklist_block = "【未完结的心事/约定/近期动态；已完成请填对应 resolved_ids】\n" + "\n".join(
+                    f"- [{ref}] {line}" for ref, _, line in entries
+                ) + "\n"
+            return (intro + mood_context + f"【本场实质互动对象列表】：\n{participants}\n" + checklist_block
+                    + f"【本场会话实录（共 {len(turns_log)} 轮）】：\n{dialogue}\n\n" + body)
 
-        async with OBSERVER_AGY_SEMAPHORE:
-            proc = await asyncio.create_subprocess_exec(
-                *cmd,
-                cwd=BASE_DIR,
-                env={**get_agy_env(), "AGY_TOOL_DOMAINS": "none"},
-                stdin=asyncio.subprocess.DEVNULL,
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.PIPE
-            )
-            try:
-                stdout, _ = await asyncio.wait_for(proc.communicate(), timeout=55.0)
-            except asyncio.TimeoutError:
-                proc.kill()
+        privacy_ctx = {"chat_id": chat_id_str, "sender_id": primary_sender, "source_scene": scene_str,
+                       "contains_master_private": session_snapshot.get("contains_master_private", False)}
+        # 旧快照的每轮继承会话来源。有显式来源的快照只有与本群一致时才能上云。
+        eligible_public = (
+            not is_private and chat_id_str == scene_str
+            and session_snapshot.get("source_scene", scene_str) == scene_str
+            and all(not t.get("is_private") and not t.get("contains_master_private")
+                    and t.get("chat_id", scene_str) == scene_str
+                    and t.get("source_scene", scene_str) == scene_str for t in turns_log)
+            and free_api_gateway.is_cloud_free_tier_allowed(**privacy_ctx)
+        )
+        parsed = {}
+        resolvable_ids = None
+        archive_scene = "local_only"
+        # 整场混合多人或多轮时，语气只标在各自原句上，不能用最后一句翻转整场结算。
+        single_signal = message_signals[0] if eligible_public and len(turns_log) == len(message_signals) == 1 else None
+        if eligible_public:
+            group_entries = [(ref, scene, public_chat_excerpt(line)) for ref, scene, line in checklist
+                             if scene == scene_str]
+            group_transcript = "\n\n".join(group_dialogue)
+            if (not any_need_calib and not has_rich_media and len(group_transcript) <= 2800
+                    and not await should_run_post_turn_observer(group_transcript, privacy_ctx=privacy_ctx)):
+                if primary_sender not in ("系统", str(BOT_QQ), ""):
+                    settle_turn_affection(primary_sender, 0.3, reason="日常群聊")
                 return
-
-        raw_out = stdout.decode("utf-8", errors="ignore").strip()
-        parsed = _extract_json_dict(raw_out)
+            group_transcript = group_transcript[-2800:]
+            prompt = prompt_for(group_entries, group_transcript, "\n".join(group_participants) or "  * (无)")
+            archive_scene = scene_str
+            resolvable_ids = {ref for ref, _, _ in group_entries}
+            fields = dict(POST_TURN_SCHEMA["properties"])
+            if active_participants:
+                fields["affection"] = _object(**{uid: _AFFECTION for uid in active_participants})
+            if not growth_evidence:
+                del fields["plasticity"]
+            if not libido_enabled_for_turn:
+                del fields["libido_event"]
+            schema = {**_object(**fields), "required": ["mood", "affection", "memory"]}
+            try:
+                response = await free_api_gateway.generate_text_or_json(
+                    pool="fast_extract", prompt=prompt, json_schema=schema, privacy_ctx=privacy_ctx,
+                )
+                result = response.get("json")
+                if response.get("ok") and isinstance(result, dict) and all(
+                    isinstance(result.get(k), dict) for k in schema["required"]
+                ):
+                    parsed = result
+            except Exception as exc:
+                print(f"[会话观察] Free Tier 暂不可用，改用本地 agy ({type(exc).__name__})")
+        else:
+            # 本地完整提示含跨会话清单和上次情绪来历；推导结果不能继承可上云的群/姐妹标签。
+            if is_private and chat_id_str == f"private_{primary_sender}" and not free_api_gateway.is_cloud_free_tier_allowed(
+                chat_id=chat_id_str, sender_id=primary_sender,
+            ):
+                archive_scene = chat_id_str
+            prompt = prompt_for(
+                checklist, full_dialogue_text, participants_block,
+                f"【此前情绪状态】：{get_mood_brief_for_observer()}\n",
+            )
+        if not parsed:
+            parsed = await _local_observation(prompt)
         if not parsed:
             return
         if growth_evidence:
@@ -512,7 +647,7 @@ async def consolidate_session_memory(session_snapshot: dict):
             raw_d_deltas = mood_blk.get("dims", {}) or {}
             d_deltas = filter_top_k_dim_deltas(raw_d_deltas, max_dims=3)
             m_reason = str(mood_blk.get("reason", "") or "").strip()
-            new_mood_state = apply_mood_update(m_delta, d_deltas, m_reason, scene_str)
+            new_mood_state = apply_mood_update(m_delta, d_deltas, m_reason, archive_scene, semantic_signal=single_signal)
             if m_reason:
                 print(f"💭 [会话情绪沉淀] 基调={new_mood_state['mood']:.1f} | 变动维度={list(d_deltas.keys())} | 来历: {m_reason}")
 
@@ -543,6 +678,8 @@ async def consolidate_session_memory(session_snapshot: dict):
         if isinstance(mem_blk, dict) and primary_sender not in ("系统", str(BOT_QQ), ""):
             for raw_rid in (mem_blk.get("resolved_ids") or []):
                 rid = str(raw_rid or "").strip()
+                if resolvable_ids is not None and rid not in resolvable_ids:
+                    continue
                 if not rid or ":" not in rid:
                     continue
                 kind, real_id = rid.split(":", 1)
@@ -560,7 +697,7 @@ async def consolidate_session_memory(session_snapshot: dict):
                         print(f"✅ [内省清理L2动态] l2:{real_id}")
 
             res_kw = str(mem_blk.get("resolved_thought_keyword", "") or "").strip()
-            if res_kw:
+            if res_kw and resolvable_ids is None:
                 resolve_pending_thought(primary_sender, res_kw)
                 kw_l3 = fulfill_permanent_facts_by_keyword(
                     primary_sender, res_kw, resolution_note="会话内省关键词自动核销"
@@ -570,8 +707,8 @@ async def consolidate_session_memory(session_snapshot: dict):
 
             new_pt = str(mem_blk.get("new_pending_thought", "") or "").strip()
             if new_pt and len(new_pt) >= 4:
-                add_pending_thought(primary_sender, new_pt, expire_days=3, source_scene=chat_id_str)
-                print(f"📌 [会话记下心事] 用户 {primary_sender} (来源:{chat_id_str}): {new_pt}")
+                add_pending_thought(primary_sender, new_pt, expire_days=3, source_scene=archive_scene)
+                print(f"📌 [会话记下心事] 用户 {primary_sender} (来源:{archive_scene}): {new_pt}")
 
             # 处理 L2 中程记忆
             mt_list = mem_blk.get("mid_term_events") or []
@@ -587,9 +724,9 @@ async def consolidate_session_memory(session_snapshot: dict):
                         importance=float(mt_ev.get("importance", 0.6) or 0.6),
                         tags=mt_ev.get("tags") or [],
                         related=mt_ev.get("related") or [],
-                        source_scene=chat_id_str
+                        source_scene=archive_scene
                     )
-                    print(f"🫧 [会话L2记忆入库] 用户 {t_uid} (来源:{chat_id_str}): {mt_text}")
+                    print(f"🫧 [会话L2记忆入库] 用户 {t_uid} (来源:{archive_scene}): {mt_text}")
 
             # 处理 L3 永久事实
             lt_list = mem_blk.get("long_term_facts") or []
@@ -607,9 +744,9 @@ async def consolidate_session_memory(session_snapshot: dict):
                         category=cat,
                         keywords=str(lt_fact.get("keywords", "") or ""),
                         fact_key=str(lt_fact.get("fact_key", "") or ""),
-                        source_scene=chat_id_str
+                        source_scene=archive_scene
                     )
-                    print(f"🏛️ [会话L3永久记忆入库] 对象 {t_id} ({lt_fact.get('fact_key')} | 来源:{chat_id_str}): {lt_content}")
+                    print(f"🏛️ [会话L3永久记忆入库] 对象 {t_id} ({lt_fact.get('fact_key')} | 来源:{archive_scene}): {lt_content}")
 
         # 4. 若本场属于授权用户的私聊/允许场景，结算 dsh-libido-panel 事件
         if libido_enabled_for_turn:
@@ -624,7 +761,7 @@ async def consolidate_session_memory(session_snapshot: dict):
                         if l_delta != 0:
                             l_delta = max(-15, min(20, l_delta))
                             l_note = str(lib_blk.get("note") or "").strip() or "对话互动"
-                            ev_res = apply_libido_event(l_delta, note=l_note)
+                            ev_res = apply_libido_event(l_delta, note=l_note, semantic_signal=single_signal)
                             print(f"🔥 [Libido结算] {l_note} ({ev_res.get('applied'):+d}): {ev_res.get('before')} -> {ev_res.get('after')}")
                 except Exception as le:
                     print(f"⚠️ [Libido结算异常]: {le}")
@@ -639,7 +776,7 @@ async def consolidate_session_memory(session_snapshot: dict):
             if isinstance(new_mood_state, dict):
                 mood_triggered = maybe_trigger_sister_chat_on_mood(
                     new_mood_state=new_mood_state,
-                    source_scene=scene_str,
+                    source_scene=archive_scene,
                     primary_sender=primary_sender,
                 )
             if not mood_triggered and not is_private and group_id and active_participants:
@@ -647,7 +784,8 @@ async def consolidate_session_memory(session_snapshot: dict):
                     group_id=int(group_id),
                     turns_log=turns_log,
                     max_resonance=max_resonance,
-                    dialogue_snippet=full_dialogue_text[-400:],
+                    dialogue_snippet=(group_transcript if eligible_public else full_dialogue_text)[-400:],
+                    source_scene=scene_str if eligible_public else "",
                 )
         except Exception as se:
             print(f"⚠️ [姐妹私聊事件评估略过]: {se}")

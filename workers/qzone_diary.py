@@ -13,9 +13,6 @@ workers/qzone_diary.py — 晚间空间说说日记自动生成（2B 0-Token 先
 """
 import os
 import re
-import json
-import uuid
-import time
 import random
 import datetime
 import asyncio
@@ -25,7 +22,6 @@ from config import (
     AGENT_NAME,
     AGY_EXECUTABLE,
     BASE_DIR,
-    BOT_NAMESPACE,
     BOT_QQ,
     CHAT_AGY_EFFORT,
     FEATURE_BILI,
@@ -41,6 +37,7 @@ from config import (
 from core.state_manager import RECENT_GROUP_MSGS
 from core.quote_resolver import MSG_RECORD_CACHE
 from core.agy_runner import GLOBAL_AGY_SEMAPHORE
+from core.free_api_gateway import generate_text_or_json, is_cloud_free_tier_allowed
 from core.napcat_client import call_onebot_api
 from social.qzone import (
     load_qzone_history,
@@ -50,6 +47,17 @@ from social.qzone import (
 from social.mid_term_memory import load_mid_term_memories
 from social.sandbox_room import record_diary_night_routine
 from social.mood_manager import get_decayed_mood_state, build_mood_injection_block
+from tools.qzone_tools import publish_qzone_feed_impl
+
+
+DIARY_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "content": {"type": "string"}, "mood": {"type": "string"},
+        "topics": {"type": "array", "items": {"type": "string"}},
+    },
+    "required": ["content", "mood", "topics"],
+}
 
 
 def get_beijing_now() -> datetime.datetime:
@@ -72,6 +80,13 @@ def _clean_chat_snippet(text: str) -> str:
     s = re.sub(r'\[CQ:[^\]]+\]', '', str(text or '')).strip()
     s = re.sub(r'\s+', ' ', s)
     return s
+
+
+def _slice_context(selected: list[dict]) -> str:
+    if not selected:
+        return "【今日状态】：今天安安静静的，群里和私聊都很冷清，基本自己在打游戏、听歌、发呆摸鱼。"
+    lines = [f"- 【{s['title']}】：{s['detail']}" for s in selected]
+    return "【今晚只挑出来的 1~2 个真实生活切片（不必全写，挑最有感觉的写即可）】：\n" + "\n".join(lines)
 
 
 def curate_today_diary_highlights(today_str: str) -> tuple[str, int, list[dict]]:
@@ -138,6 +153,10 @@ def curate_today_diary_highlights(today_str: str) -> tuple[str, int, list[dict]]
             if _EMOTION_OR_FUN_RE.search(txt):
                 bonus += 1.0
             candidates.append({
+                # 旧 L2 若无明确来源，或 target 本身标明私聊，不能靠公开目标标签放行。
+                "source_scene": src or "unknown",
+                "chat_id": tid if tid.startswith(("private_", "group_")) and tid != "group_common" else "",
+                "contains_master_private": e.get("contains_master_private", False),
                 "score": 5.5 + imp * 3.0 + bonus + random.uniform(0.0, 0.8),
                 "kind": "sister_l2" if is_sister_mem else "l2_event",
                 "title": "今天和姐妹私下聊到的小日常" if is_sister_mem else "今天一件印象挺深的小事",
@@ -161,6 +180,7 @@ def curate_today_diary_highlights(today_str: str) -> tuple[str, int, list[dict]]
                 b_score = float(best_bili.get("score", 60))
                 if b_title:
                     candidates.append({
+                        "source_scene": "bili_video",
                         "score": 4.2 + min(3.5, max(0.0, (b_score - 55.0) / 10.0)) + random.uniform(0.0, 0.8),
                         "kind": "bili_highlight",
                         "title": "今天在 B站 摸鱼刷到的视频",
@@ -299,6 +319,7 @@ def curate_today_diary_highlights(today_str: str) -> tuple[str, int, list[dict]]
                 else:
                     slice_title = "今天在群里聊到的一段趣事"
                 burst_cands.append({
+                    "source_scene": f"group_{cid}" if cid in allowed_gids else cid,
                     "score": sc,
                     "kind": "sister_chat" if cid in sister_priv_scenes else "chat_slice",
                     "title": slice_title,
@@ -335,11 +356,7 @@ def curate_today_diary_highlights(today_str: str) -> tuple[str, int, list[dict]]
     sections = []
     if mood_line:
         sections.append(mood_line)
-    if selected:
-        slice_lines = [f"- 【{s['title']}】：{s['detail']}" for s in selected]
-        sections.append("【今晚只挑出来的 1~2 个真实生活切片（不必全写，挑最有感觉的写即可）】：\n" + "\n".join(slice_lines))
-    else:
-        sections.append("【今日状态】：今天安安静静的，群里和私聊都很冷清，基本自己在打游戏、听歌、发呆摸鱼。")
+    sections.append(_slice_context(selected))
 
     return "\n\n".join(sections), total_raw_events, selected
 
@@ -400,6 +417,8 @@ LAST_QZONE_POSTED_DATE = ""
 
 async def _run_qzone_diary_attempt(today_str: str, now: datetime.datetime, q_hist: list) -> dict:
     """执行单次空间晚间日记策展、生成与云端发帖校验。"""
+    if is_qzone_published_today(today_str):
+        return {"ok": True}
     # 2B Step 1：0-Token 本地策展（只留 1~2 个高光切片，拒绝流水账原料）
     topics_context, total_events, selected_slices = curate_today_diary_highlights(today_str)
     print(f"🧠 [空间日记策展] 扫描 {total_events} 条当日素材 -> 精选 {len(selected_slices)} 个具体生活切片！")
@@ -423,12 +442,8 @@ async def _run_qzone_diary_attempt(today_str: str, now: datetime.datetime, q_his
     except Exception:
         pass
 
-    identity_hint = AGENT_CONTINUATION_ANCHOR or f"{AGENT_FULL_NAME}（{AGENT_NAME}），20岁现代都市女生"
-    diary_prompt = (
-        f"现在是 {today_str} 晚上 {now.strftime('%H:%M')}。请以{AGENT_FULL_NAME}（{AGENT_NAME}）的口吻，发一条今晚的 QQ 空间说说。\n"
-        f"【人设参考】：{identity_hint}\n\n"
-        f"{topics_context}\n\n"
-        f"【你最近发过的空间说说（本次请换完全不同的开头、句式与切入点，严禁撞车）】：\n{recent_diaries_text}\n\n"
+    opening = f"现在是 {today_str} 晚上 {now.strftime('%H:%M')}。请以{AGENT_FULL_NAME}（{AGENT_NAME}）的口吻，发一条今晚的 QQ 空间说说。\n"
+    style_prompt = (
         f"【今晚状态与写法】：\n"
         f"- 篇幅：{style_info['type']}（{style_info['length_desc']}）\n"
         f"- 风格：{style_info['guidance']}\n"
@@ -438,9 +453,56 @@ async def _run_qzone_diary_attempt(today_str: str, now: datetime.datetime, q_his
         f"2. **严禁 AI 作文腔和正能量鸡汤结尾**（禁止出现“今天真是充实/有趣的一天”“总的来说”“新的一天也要加油”“希望明天……”等套话）；\n"
         f"3. 像真人睡前随手发一条说说，多用“我”自称，少用 Emoji 与括号动作描写；\n"
         f"4. 如果今天本身很冷清，就坦然写犯困、打游戏或发呆的小碎念，绝不硬编不存在的剧情；若提到与姐妹私聊的趣事，只写轻松日常或情绪，绝不泄露第三方群友的隐私细节；\n"
-        f"5. 写好后请直接调用 qzone_action(action='publish', content=..., mood=..., topics='空友爱看,日常碎片(或深夜碎念/游戏日常等标签)', caller_id='system') 发布，勿只输出纯文本。"
     )
 
+    # 全部切片必须独立通过。7D 心情缘由、无来源的历史草稿及本地人设只进入 CLI。
+    cloud_allowed = all(
+        # quote_resolver 回填的摘要只按 message_id 溯源，群聊切片也可能引用其他会话。
+        "【回复 @" not in s["detail"] and is_cloud_free_tier_allowed(
+            chat_id=s.get("chat_id", ""), source_scene=s.get("source_scene", ""),
+            contains_master_private=s.get("contains_master_private", False),
+        )
+        for s in selected_slices
+    )
+    draft = None
+    if cloud_allowed:
+        published_history = "\n".join(str(d["content"])[:100] for d in q_hist[-3:]
+                                      if isinstance(d, dict) and d.get("cloud_published") is True and d.get("content"))
+        cloud_prompt = (
+            opening + _slice_context(selected_slices) + "\n" + style_prompt
+            + f"\n最近公开发表过的说说（换一个开头）：\n{published_history}\n"
+            + "输出 JSON，content 为正文，mood 为心情，topics 为话题字符串数组。"
+        )
+        try:
+            result = await generate_text_or_json(
+                pool="primary_quality", prompt=cloud_prompt, json_schema=DIARY_SCHEMA,
+                privacy_ctx={"source_scene": "public_qzone"},
+            )
+            data = result.get("json")
+            if (result.get("ok") and isinstance(data, dict)
+                    and isinstance(data.get("content"), str) and data["content"].strip()
+                    and isinstance(data.get("mood"), str) and isinstance(data.get("topics"), list)
+                    and all(isinstance(t, str) for t in data["topics"])):
+                draft = data
+        except Exception:
+            print("⚠️ [空间日记] Free Tier 生成不可用，切换本地 agy。")
+
+    if is_qzone_published_today(today_str):
+        return {"ok": True}
+    if draft is not None:
+        try:
+            await publish_qzone_feed_impl(draft["content"].strip(), draft["mood"], ",".join(draft["topics"]), caller_id="system")
+        except Exception:
+            print("⚠️ [空间日记] Python 发布异常，核验发布记录后按原排期重试。")
+        return _verify_diary_publication(today_str, "Python 发布未确认")
+
+    identity_hint = AGENT_CONTINUATION_ANCHOR or f"{AGENT_FULL_NAME}（{AGENT_NAME}），20岁现代都市女生"
+    diary_prompt = (
+        opening + f"【人设参考】：{identity_hint}\n\n{topics_context}\n\n"
+        f"【你最近发过的空间说说（本次请换完全不同的开头、句式与切入点，严禁撞车）】：\n{recent_diaries_text}\n\n"
+        + style_prompt + "5. 写好后请直接调用 qzone_action(action='publish', content=..., mood=..., "
+        "topics='空友爱看,日常碎片(或深夜碎念/游戏日常等标签)', caller_id='system') 发布，勿只输出纯文本。"
+    )
     model_flags, _, _ = build_agy_model_flags(effort=CHAT_AGY_EFFORT, allow_low=False)
     cmd = [
         AGY_EXECUTABLE,
@@ -457,13 +519,21 @@ async def _run_qzone_diary_attempt(today_str: str, now: datetime.datetime, q_his
                 cwd=BASE_DIR,
                 env={**get_agy_env(), "AGY_TOOL_DOMAINS": "system_admin", "AGY_CALLER_ID": "system"},
                 stdin=asyncio.subprocess.DEVNULL,
-                start_new_session=True
+                start_new_session=os.name != "nt",
             )
-            returncode = await asyncio.wait_for(process.wait(), timeout=180.0)
+            try:
+                returncode = await asyncio.wait_for(process.wait(), timeout=180.0)
+            finally:
+                if process.returncode is None:
+                    process.kill()
+                    await process.wait()
         except Exception as e:
             print(f"⚠️ 空间日记执行异常: {e}")
-            return {"ok": False, "error": f"执行异常: {e}"}
+            return _verify_diary_publication(today_str, f"执行异常: {e}")
+    return _verify_diary_publication(today_str, f"大模型未完成空间云端发布 (exit={returncode})")
 
+
+def _verify_diary_publication(today_str: str, error: str) -> dict:
     if is_qzone_published_today(today_str):
         print("✅ 空间晚间日记云端发布并核验通过！")
         return {"ok": True}
@@ -472,7 +542,7 @@ async def _run_qzone_diary_attempt(today_str: str, now: datetime.datetime, q_his
     if isinstance(st, dict) and st.get("date") == today_str and not st.get("ok"):
         err_detail = f"code={st.get('code')}: {st.get('error', '未知错误')}"
     else:
-        err_detail = f"大模型未完成空间云端发布 (exit={returncode})"
+        err_detail = error
     print(f"⚠️ [空间日记] 本轮未完成云端发布: {err_detail}")
     return {"ok": False, "error": err_detail}
 

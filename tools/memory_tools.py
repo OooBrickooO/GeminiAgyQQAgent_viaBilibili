@@ -8,10 +8,12 @@ tools/memory_tools.py — L3 永久长效记忆写入与毫秒级混合检索 MC
 - record_pending_thought_impl / resolve_pending_thought_impl: 挂起心事管理
 """
 import os
+import asyncio
 import json
 import uuid
 import datetime
 from config import BOT_NAMESPACE, log_mcp_tool
+from social.vector_store import locked_scene
 from social.long_term_memory import (
     upsert_permanent_fact,
     search_long_term_and_archive,
@@ -32,12 +34,14 @@ async def save_long_term_memory_impl(
     """
     log_mcp_tool("save_long_term_memory", f"对象={target_id}, 类别={category}, 键={fact_key} -> {content[:50]}")
     try:
-        res = upsert_permanent_fact(
+        res = await asyncio.to_thread(
+            upsert_permanent_fact,
             target_id=str(target_id),
             content=content,
             category=category,
             keywords=keywords,
-            fact_key=fact_key
+            fact_key=fact_key,
+            source_scene=locked_scene() or "local_only"
         )
         if not res:
             return "写入失败：记忆内容不能为空或过短。"
@@ -64,7 +68,8 @@ async def search_memory_impl(
     """
     log_mcp_tool("search_memory", f"检索词='{query}', 对象={target_id}, 含聊天归档={include_archive}")
     try:
-        return search_long_term_and_archive(
+        return await asyncio.to_thread(
+            search_long_term_and_archive,
             query=query,
             target_id=target_id,
             include_archive=include_archive,
@@ -84,7 +89,8 @@ async def recall_past_memory_impl(chat_id: str, days_ago: int = 1, keyword: str 
     try:
         fast_result = ""
         if keyword and keyword.strip():
-            fast_result = search_long_term_and_archive(query=keyword.strip(), target_id=chat_id, include_archive=True, limit=6)
+            fast_result = await asyncio.to_thread(search_long_term_and_archive, query=keyword.strip(),
+                                                 target_id=chat_id, include_archive=True, limit=6)
             if "均未找到" not in fast_result:
                 return fast_result
 
@@ -243,10 +249,13 @@ async def resolve_memory_fact_impl(
 
         # 2. 按关键词联动核销同源 L3 / 挂念心事 / L2 近期动态
         if clean_kw:
-            l3_hits = fulfill_permanent_facts_by_keyword(
+            l3_hits = await asyncio.to_thread(
+                fulfill_permanent_facts_by_keyword,
                 target_id=resolved_tid or "auto",
                 keyword=clean_kw,
-                resolution_note=reason
+                resolution_note=reason,
+                # 若关键词由刚核销的本地事实反推，其来源可能是私聊。
+                source_scene=locked_scene() if keyword.strip() else "local_only"
             )
             for item in l3_hits:
                 tag = f"L3约定(#{item.get('id')}: {item.get('content', '')})"

@@ -820,7 +820,7 @@ async def comment_friend_feed(friend_uin: str, feed_tid: str, comment_text: str)
         return {"success": False, "code": -500, "error": str(e), "message": f"评论发表失败: {str(e)}"}
 
 
-async def fetch_user_qzone_feeds(target_uin: str, count: int = 8) -> dict:
+async def fetch_user_qzone_feeds(target_uin: str, count: int = 8, *, anonymous: bool = False) -> dict:
     """
     拉取指定 QQ 好友的空间说说列表（emotion_cgi_msglist_v6）。
     """
@@ -832,7 +832,8 @@ async def fetch_user_qzone_feeds(target_uin: str, count: int = 8) -> dict:
         parsed = {}
         resp_text = ""
         for attempt in range(2):
-            auth = await get_qzone_auth(force_refresh=(attempt > 0))
+            # 匿名回读用于确认缺少 per-post 可见性标记的动态。此请求不加载或发送账号凭证。
+            auth = {"g_tk": 5381} if anonymous else await get_qzone_auth(force_refresh=(attempt > 0))
             if not auth:
                 return {"ok": False, "uin": clean_uin, "permission_denied": False, "auth_expired": True, "code": -101, "feeds": [], "error": "未能获取 QQ 空间凭证"}
 
@@ -848,7 +849,7 @@ async def fetch_user_qzone_feeds(target_uin: str, count: int = 8) -> dict:
                 "callback": "_preloadCallback",
                 "code_version": "1",
                 "format": "jsonp",
-                "need_private_comment": "1",
+                "need_private_comment": "0" if anonymous else "1",
             }
             if auth.get("qzonetoken"):
                 params["qzonetoken"] = auth["qzonetoken"]
@@ -857,8 +858,9 @@ async def fetch_user_qzone_feeds(target_uin: str, count: int = 8) -> dict:
                 "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
                 "Origin": "https://user.qzone.qq.com",
                 "Referer": f"https://user.qzone.qq.com/{clean_uin}",
-                "Cookie": auth["cookies"],
             }
+            if not anonymous:
+                headers["Cookie"] = auth["cookies"]
             async with httpx.AsyncClient(timeout=12.0, headers=headers, trust_env=False) as client:
                 resp = await client.get(url, params=params)
                 resp_text = resp.text
@@ -879,7 +881,7 @@ async def fetch_user_qzone_feeds(target_uin: str, count: int = 8) -> dict:
 
             code = int(parsed.get("code", -1))
             if code != 0:
-                if attempt == 0 and _is_qzone_auth_expired(code, parsed, resp_text):
+                if not anonymous and attempt == 0 and _is_qzone_auth_expired(code, parsed, resp_text):
                     invalidate_qzone_auth_cache()
                     continue
                 subcode = int(parsed.get("subcode", 0) or 0)
@@ -915,6 +917,15 @@ async def fetch_user_qzone_feeds(target_uin: str, count: int = 8) -> dict:
             pics = item.get("pic") or []
             if not isinstance(pics, list):
                 pics = []
+            image_urls = []
+            for pic in pics[:4]:
+                if isinstance(pic, dict):
+                    for key in ("url2", "url1", "smallurl", "url3"):
+                        pic_url = pic.get(key)
+                        if isinstance(pic_url, str) and pic_url.strip():
+                            image_urls.append(pic_url.strip())
+                            break
+            rights = item.get("ugc_right")
             comments_preview = []
             for c in (item.get("commentlist") or [])[:3]:
                 if isinstance(c, dict):
@@ -931,6 +942,9 @@ async def fetch_user_qzone_feeds(target_uin: str, count: int = 8) -> dict:
                 "created_time": int(item.get("created_time", 0) or 0),
                 "has_images": len(pics) > 0,
                 "image_count": len(pics),
+                "image_urls": image_urls,
+                "is_public": anonymous if rights is None else str(rights) == "1",
+                "visibility_unknown": rights is None and not anonymous,
                 "like_count": int(item.get("likeTotal", item.get("cmtnum", 0)) or 0),
                 "comments_preview": comments_preview,
             })

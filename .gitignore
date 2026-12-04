@@ -61,3 +61,11 @@ studio_index.json
 public_bundle/
 webui/showcase/_private/
 敏感信息.md
+
+# 本地 Gemini 凭证、配额、语义向量及趋势查询缓存
+/gemini_api_secrets.json
+/data/free_api_quota.db*
+/agents/*/data/free_api_quota.db*
+semantic_vectors.db*
+/data/trend_cache/
+bili_audio_*.mp3

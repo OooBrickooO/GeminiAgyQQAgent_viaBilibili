@@ -10,6 +10,9 @@ import sys
 import json
 import time
 import asyncio
+from contextlib import AsyncExitStack, suppress
+import ipaddress
+import math
 import mimetypes
 import argparse
 from typing import TYPE_CHECKING
@@ -30,7 +33,7 @@ from webui.config import (
     STATIC_DIR,
     TEMPLATE_DIR,
 )
-from webui.agent_router import dispatch_webui_api, list_agents_payload
+from webui.agent_router import ACTIVE_AGENT_ID, dispatch_webui_api, list_agents_payload
 from webui.api.plasticity_api import plasticity_error
 from webui.api.sandbox_api import sandbox_error, showcase_error, studio_error
 
@@ -106,6 +109,232 @@ def _studio_browser_allowed(headers) -> bool:
         return parsed.scheme in ("http", "https") and parsed.netloc.lower() == headers.get("Host", "").lower()
     except ValueError:
         return False
+
+
+_MUSIC_MODEL = "models/lyria-realtime-exp"
+_VOICE_MODELS = ("gemini-3.8-live", "gemini-2.5-flash-native-audio-preview")
+_ROOM_VOICES = {
+    "mi": "你是小屋里的星见弥，轻快亲切，偶尔用猫咪语气。",
+    "sister": "你是星见弥的姐妹，语气温柔，有自己的主见。",
+}
+_MOOD_STYLES = {
+    "happy": ("开心", "bright syncopated acoustic guitar"),
+    "calm": ("平静", "soft ambient piano"),
+    "sweet": ("甜蜜", "warm celesta and harp"),
+    "proud": ("得意", "confident staccato brass"),
+    "worry": ("担忧", "pensive minor-key strings"),
+    "sulky": ("闷闷不乐", "muted downtempo bass"),
+    "jealous": ("吃醋", "restless pizzicato strings"),
+}
+_LAN_RANGES = tuple(map(ipaddress.ip_network, (
+    "127.0.0.0/8", "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16",
+    "100.64.0.0/10", "169.254.0.0/16", "::1/128", "fc00::/7", "fe80::/10",
+)))
+
+
+def _lan_address(host):
+    try:
+        addr = ipaddress.ip_address(host)
+        addr = getattr(addr, "ipv4_mapped", None) or addr
+        return any(addr in block for block in _LAN_RANGES)
+    except ValueError:
+        return False
+
+
+def _live_console_allowed(request):
+    headers = request.headers
+    if not _studio_browser_allowed(headers) or not request.client or not _lan_address(request.client.host):
+        return False
+    # 同源公网反代也不能开麦。只接受本机/内网主机，代理链中有未知来源时关闭入口。
+    if headers.get("Forwarded") or headers.get("Tailscale-Funnel-Request"):
+        return False
+    for field in ("X-Forwarded-For", "X-Real-IP"):
+        if field in headers and not all(_lan_address(ip.strip()) for ip in headers[field].split(",")):
+            return False
+    for authority in (headers.get("Host", ""), headers.get("X-Forwarded-Host", headers.get("Host", ""))):
+        try:
+            host = urlsplit("//" + authority).hostname or ""
+        except ValueError:
+            return False
+        if not (_lan_address(host) or re.fullmatch(r"[a-z][a-z0-9-]*", host)
+                or host.endswith((".local", ".lan", ".ts.net", ".localhost"))):
+            return False
+    return True
+
+
+def _audio_settings(agent):
+    from core import free_api_gateway as gateway
+    return gateway._settings(agent) if agent in _ROOM_VOICES else {}
+
+
+def _audio_enabled(settings, feature):
+    flags = settings.get("features", {})
+    return bool(settings and isinstance(flags, dict) and flags.get(feature + "_enabled", True) is True)
+
+
+async def _public_mood(agent):
+    from core import free_api_gateway as gateway
+
+    details = await asyncio.to_thread(dispatch_webui_api, agent, "get_mood_details")
+    scene = str(details.get("mood", {}).get("last_source_scene", "")).strip()
+    if scene.startswith("group_") and agent != ACTIVE_AGENT_ID:
+        whitelist = await asyncio.to_thread(dispatch_webui_api, agent, "get_whitelist_overview")
+        groups = (row["group_id"] for row in whitelist.get("groups", []) if row.get("whitelisted"))
+        if not gateway.is_allowed_group_scene(scene, groups):
+            return {}
+    elif scene.startswith("private_") or (scene not in ("", "日常陪伴") and not
+            await asyncio.to_thread(gateway.is_cloud_free_tier_allowed, source_scene=scene)):
+        return {}
+    levels = {}
+    for dim in details.get("dims", []):
+        key, value = dim.get("key"), dim.get("value")
+        if key in _MOOD_STYLES and type(value) in (float, int) and math.isfinite(value) and value > 0:
+            levels[key] = min(value, 100) / 100
+    return levels
+
+
+async def _until_first(*coroutines):
+    """任一方向结束（包括浏览器在握手中挂断）即取消并回收其余任务。"""
+    tasks = [asyncio.create_task(coro) for coro in coroutines]
+    try:
+        done, _ = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
+        for task in tasks:
+            if task in done:
+                task.result()
+    finally:
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+
+
+async def _music_stream(ws, session, agent):
+    from google.genai import types
+
+    async def update_prompts():
+        first = True
+        while True:
+            next_update = time.monotonic() + 15
+            levels = await _public_mood(agent)
+            prompts = [types.WeightedPrompt(text=_MOOD_STYLES[k][1], weight=v) for k, v in levels.items()]
+            await session.set_weighted_prompts(prompts or [types.WeightedPrompt(text="gentle instrumental piano", weight=1)])
+            if first:
+                await session.play()
+                await ws.send_text("ready")
+                first = False
+            await asyncio.sleep(max(0, next_update - time.monotonic()))
+
+    async def play_audio():
+        async for message in session.receive():
+            if message.server_content:
+                for chunk in message.server_content.audio_chunks or []:
+                    if chunk.data:
+                        await ws.send_bytes(chunk.data)
+
+    await _until_first(update_prompts(), play_audio())
+
+
+async def _voice_stream(ws, session, microphone):
+    from google.genai import types
+
+    async def upload():
+        while True:
+            data = await microphone.get()
+            await session.send_realtime_input(audio=types.Blob(data=data, mime_type="audio/pcm;rate=16000"))
+
+    async def playback():
+        while True:
+            received = False
+            async for message in session.receive():  # 一次 receive 只读一轮对话
+                received = True
+                content = message.server_content
+                if content and content.interrupted:
+                    await ws.send_text("clear")
+                elif content and content.model_turn:
+                    for part in content.model_turn.parts or []:
+                        blob = part.inline_data
+                        if blob and (blob.mime_type or "").startswith("audio/pcm") and blob.data:
+                            await ws.send_bytes(blob.data)
+            if not received:
+                raise ConnectionError
+
+    await ws.send_text("ready")
+    await _until_first(upload(), playback())
+
+
+async def _audio_upstream(ws, agent, feature, microphone):
+    from core import free_api_gateway as gateway
+    from starlette.websockets import WebSocketDisconnect
+
+    settings = await asyncio.to_thread(_audio_settings, agent)
+    if not _audio_enabled(settings, feature):
+        return
+    music = feature == "live_music"
+    voice_config = None
+    if not music:
+        levels = await _public_mood(agent)
+        mood = "、".join(_MOOD_STYLES[k][0] for k in sorted(levels, key=levels.get, reverse=True)[:2])
+        voice_config = {"response_modalities": ["AUDIO"], "system_instruction":
+                        _ROOM_VOICES[agent] + "用简短自然的中文回应眼前的语音。" + (f"小屋当前氛围：{mood}。" if mood else "")}
+
+    for model in ((_MUSIC_MODEL,) if music else _VOICE_MODELS):
+        keys = dict(settings["keys"])
+        while keys:
+            reservation = await asyncio.to_thread(gateway._reserve, model, 1500 if music else math.inf, keys)
+            if not reservation:
+                break
+            day, name = reservation
+            key = keys.pop(name)
+            try:
+                with gateway._client(key, settings.get("proxy"), 15, api_version="v1alpha" if music else "v1beta") as client:
+                    async with client.aio as aio, AsyncExitStack() as stack:
+                        connect = (aio.live.music.connect(model=model) if music else
+                                   aio.live.connect(model=model, config=voice_config))
+                        session = await asyncio.wait_for(stack.enter_async_context(connect), 15)
+                        if music:
+                            await _music_stream(ws, session, agent)
+                        else:
+                            if session.setup_complete is None:
+                                raise ConnectionError("Live setup incomplete")
+                            await _voice_stream(ws, session, microphone)
+                        return
+            except WebSocketDisconnect:
+                return
+            except Exception as exc:
+                if gateway._error_code(exc) == 429:
+                    await asyncio.to_thread(gateway._cooldown, day, name, model, False)
+                if not music and model == _VOICE_MODELS[0]:
+                    await ws.send_text("clear")
+                    break  # 主模型握手或流内故障，立刻切备用模型
+
+
+async def _audio_socket(ws, agent, feature):
+    if (not ws.headers.get("Origin") or not _studio_browser_allowed(ws.headers)
+            or agent not in _ROOM_VOICES or (feature == "live_voice" and not _live_console_allowed(ws))):
+        await ws.close(code=1008)
+        return
+    await ws.accept()
+    microphone = asyncio.Queue(maxsize=24)
+
+    async def browser_input():
+        while True:
+            message = await ws.receive()
+            if message["type"] == "websocket.disconnect":
+                return
+            data = message.get("bytes")
+            if feature != "live_voice" or not data or len(data) % 2 or len(data) > 32768:
+                await ws.close(code=1003)
+                return
+            if microphone.full():
+                microphone.get_nowait()
+            microphone.put_nowait(data)
+
+    try:
+        await _until_first(browser_input(), _audio_upstream(ws, agent, feature, microphone))
+    except Exception:
+        pass  # SDK 报错可能含鉴权信息，浏览器只收固定原因
+    finally:
+        with suppress(OSError, RuntimeError):
+            await ws.close(code=1013, reason="实时音频暂不可用")
 
 
 def _dispatch_studio(query: dict, *, manage: bool = False, public: bool = False, body: bytes = b"") -> dict:
@@ -264,11 +493,14 @@ def create_fastapi_app() -> "FastAPI":
 
     active_websockets: list[WebSocket] = []
 
+    # 只装入本机 ASGI 页面。静态导出的小屋、沙盒作品和原生 HTTP 页面各自独立。
+    audio_script = '<script type="module" src="/static/js/live_audio.js"></script>'
+
     @app.get("/", response_class=HTMLResponse)
     async def index_page():
         index_file = os.path.join(TEMPLATE_DIR, "index.html")
         with open(index_file, "r", encoding="utf-8") as f:
-            return HTMLResponse(content=f.read())
+            return HTMLResponse(content=f.read().replace("</body>", audio_script + "</body>"))
 
     @app.get("/api/agents")
     async def api_agents():
@@ -325,6 +557,8 @@ def create_fastapi_app() -> "FastAPI":
     @app.get("/showcase/{rel_path:path}")
     def serve_showcase(rel_path: str, agent: str = ""):
         status, body, headers = _showcase_file_response(rel_path, agent)
+        if status == 200 and rel_path in ("", "index.html"):
+            body = body.replace(b"</body>", audio_script.encode() + b"</body>")
         return Response(content=body, status_code=status, headers=headers)
 
     @app.get("/api/sandbox/studio")
@@ -570,6 +804,20 @@ def create_fastapi_app() -> "FastAPI":
             return _forward_to_bubble_dispatcher("/deskpet_result", payload if isinstance(payload, dict) else {})
         except Exception as e:
             return JSONResponse({"ok": False, "error": str(e)}, status_code=400)
+
+    @app.get("/api/realtime")
+    def realtime_features(request: Request, agent: str = "mi"):
+        settings = _audio_settings(agent)
+        return {"bgm": _audio_enabled(settings, "live_music"),
+                "live_call": _live_console_allowed(request) and _audio_enabled(settings, "live_voice")}
+
+    @app.websocket("/ws/bgm")
+    async def websocket_bgm(ws: WebSocket, agent: str = "mi"):
+        await _audio_socket(ws, agent, "live_music")
+
+    @app.websocket("/ws/live_call")
+    async def websocket_live_call(ws: WebSocket, agent: str = "mi"):
+        await _audio_socket(ws, agent, "live_voice")
 
     @app.websocket("/ws")
     async def websocket_endpoint(ws: WebSocket, agent: str = ""):

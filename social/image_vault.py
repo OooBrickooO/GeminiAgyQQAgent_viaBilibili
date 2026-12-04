@@ -10,12 +10,18 @@ import html
 import json
 import time
 import hashlib
+import asyncio
+from contextvars import ContextVar
+from pathlib import Path
 import httpx
+from core import free_api_gateway
+from social import vector_store as vectors
 from config import IMAGE_VAULT_FILE, IMAGE_CACHE_DIR, ONEBOT_HTTP_URL, NAPCAT_TOKEN
 
 # 内存中的图片引用池
 IMAGE_VAULT = {}
 IMAGE_COUNTER = 0
+_incoming_images = ContextVar("incoming_vault_images", default=None)
 
 
 def load_image_vault():
@@ -124,6 +130,59 @@ def find_handled_duplicate(img_id: str, md5: str) -> dict | None:
     return None
 
 
+async def _prepare_vault_image(img_id, group_id, download=None):
+    path = await (download if download is not None else resolve_and_download_image(img_id))
+    scene = f"group_{group_id}" if group_id else ""
+    load_image_vault()
+    if (not path or IMAGE_VAULT.get(img_id, {}).get("source_scene") != scene
+            or not vectors.public_context(scene) or not free_api_gateway.is_feature_enabled("image_vault_vector_dedup")):
+        return
+    try:
+        data = await asyncio.to_thread(Path(path).read_bytes)
+        part = await asyncio.to_thread(vectors.image_part, data)
+        if not part:
+            return
+        embedded = await vectors.embed([part], scene)
+        if not embedded:
+            return
+        load_image_vault()
+        current = IMAGE_VAULT.get(img_id)
+        if not current or current.get("source_scene") != scene:
+            return
+        # 只在同一群的实际图片之间复用锚点；保留消息中已经发出的新编号作为别名。
+        peers = [i for i, v in IMAGE_VAULT.items() if i != img_id and v.get("source_scene") == scene
+                 and not v.get("duplicate_of")]
+        duplicate = vectors.find_near_duplicate("image_vault", embedded[0], .94, item_ids=peers)
+        if duplicate:
+            current["duplicate_of"] = duplicate[0]
+            save_image_vault()
+        else:
+            vectors.upsert_vector("image_vault", img_id, vectors.content_hash(data), embedded[0])
+    except (OSError, ValueError):
+        return
+
+
+def confirm_image_source(chat_id, sender_id, message):
+    """嗅图早于群聊/临时私聊分流。只接受本次事件在实际消息路由中确认的通道。"""
+    pending = _incoming_images.get()
+    if not pending or pending[0] is not message or pending[1] != str(sender_id):
+        return
+    _incoming_images.set(None)
+    load_image_vault()
+    public_images = []
+    for img_id, download in pending[2]:
+        info = IMAGE_VAULT.get(img_id)
+        if not info:
+            continue
+        info["source_scene"] = chat_id
+        group = info.get("group_id")
+        if group and chat_id == f"group_{group}" and vectors.public_context(chat_id):
+            public_images.append((img_id, group, download))
+    save_image_vault()
+    for img_id, group, download in public_images:
+        vectors.schedule(_prepare_vault_image(img_id, group, download))
+
+
 def process_message_images(raw_text: str, sender_id: str, nickname: str, group_id, relation_tag_func=None):
     """
     嗅探消息中的 [CQ:image, ...]，生成 [图片#img_X] 简短锚点并缓存元信息到 IMAGE_VAULT
@@ -133,6 +192,7 @@ def process_message_images(raw_text: str, sender_id: str, nickname: str, group_i
     relation_tag_func: 可选回调，接收 user_id_str 返回关系标签字符串 (注入以避免循环引用)
     """
     global IMAGE_COUNTER
+    _incoming_images.set(None)
     image_pattern = r'\[CQ:image,([^\]]+)\]'
     matches = list(re.finditer(image_pattern, raw_text))
     if not matches:
@@ -143,6 +203,7 @@ def process_message_images(raw_text: str, sender_id: str, nickname: str, group_i
 
     replaced_text = raw_text
     extracted_imgs = []
+    downloads = []
 
     for match in matches:
         full_tag = match.group(0)
@@ -167,7 +228,8 @@ def process_message_images(raw_text: str, sender_id: str, nickname: str, group_i
         existing_id = None
         if dedup_key:
             for k, v in IMAGE_VAULT.items():
-                if v.get("dedup_key") == dedup_key:
+                if (v.get("dedup_key") == dedup_key and v.get("group_id") == str(group_id or "")
+                        and (group_id or v.get("sender_id") == str(sender_id))):
                     existing_id = k
                     break
 
@@ -193,6 +255,7 @@ def process_message_images(raw_text: str, sender_id: str, nickname: str, group_i
             "sender_id": str(sender_id),
             "sender_nick": nickname,
             "group_id": str(group_id) if group_id else "",
+            "source_scene": "local_only",
             "time": time.time(),
             "relation": relation,
             "status": "pending",
@@ -204,17 +267,16 @@ def process_message_images(raw_text: str, sender_id: str, nickname: str, group_i
 
         # 异步预下载图片到本地 image_cache/，确保大模型看图时秒级就绪
         try:
-            import asyncio
-            loop = asyncio.get_event_loop()
-            if loop.is_running():
-                asyncio.create_task(resolve_and_download_image(img_id))
-        except Exception:
-            pass
+            download = asyncio.get_running_loop().create_task(resolve_and_download_image(img_id))
+        except RuntimeError:
+            download = None
+        downloads.append((img_id, download))
 
     if len(IMAGE_VAULT) > 1000:
         keys = list(IMAGE_VAULT.keys())
         for k in keys[:-1000]:
             IMAGE_VAULT.pop(k, None)
+            vectors.delete_vector("image_vault", k)
             old_file = os.path.join(IMAGE_CACHE_DIR, f"{k}.jpg")
             if os.path.exists(old_file):
                 try:
@@ -223,6 +285,8 @@ def process_message_images(raw_text: str, sender_id: str, nickname: str, group_i
                     pass
 
     save_image_vault()
+    if downloads:
+        _incoming_images.set((replaced_text, str(sender_id), downloads))
     return replaced_text, extracted_imgs
 
 
@@ -233,7 +297,7 @@ def get_recent_images_summary(group_id_str: str, limit: int = 3) -> str:
     now = time.time()
     for img_id in reversed(list(IMAGE_VAULT.keys())):
         item = IMAGE_VAULT[img_id]
-        if item.get("status", "pending") != "pending":
+        if item.get("status", "pending") != "pending" or item.get("duplicate_of") in IMAGE_VAULT:
             continue
         if item.get("group_id") == str(group_id_str) and (now - item.get("time", now)) <= 900:
             age_mins = int((now - item.get("time", now)) / 60)
